@@ -3,6 +3,7 @@
 Run:  python -m unittest -v test_llm_chess
 """
 
+import http.client
 import json
 import re
 import os
@@ -333,6 +334,58 @@ class HumanPlayerTests(ArenaTestCase):
                 names = re.findall(r'<rect[^>]*class="square [^"]*?([a-h][1-8])"', state['svg'])
                 self.assertEqual(sorted(names), sorted(chess.SQUARE_NAMES))
                 arena.stop()
+
+
+class HttpTests(ArenaTestCase):
+    def setUp(self):
+        super().setUp()
+        self.arena = self.make_arena(ScriptedProvider(['e7e5'] * 3))
+        self.token = 'test-token'
+        self.server = llm_chess.ThreadingHTTPServer(
+            ('127.0.0.1', 0), llm_chess.make_handler(self.arena, self.token))
+        threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': .05}, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.port = self.server.server_port
+
+    def call(self, method, path, body=None, token=None):
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        headers = {'Host': f'127.0.0.1:{self.port}', 'Content-Type': 'application/json',
+                   'X-Arena-Token': self.token if token is None else token}
+        connection.request(method, path, None if body is None else json.dumps(body), headers)
+        response = connection.getresponse()
+        data = response.read().decode('utf-8')
+        connection.close()
+        return response.status, data
+
+    def test_http_requires_token(self):
+        status, _ = self.call('POST', '/api/move', {'move': 'e4'}, token='wrong')
+        self.assertEqual(status, 403)
+        status, _ = self.call('POST', '/api/resign', {}, token='')
+        self.assertEqual(status, 403)
+        status, page = self.call('GET', '/')
+        self.assertEqual(status, 200)
+        self.assertIn("const token='test-token'", page)
+
+    def test_http_move_and_resign_endpoints(self):
+        status, _ = self.call('POST', '/api/start', HUMAN_WHITE)
+        self.assertEqual(status, 200)
+        wait_for(lambda: self.arena.snapshot()['human_to_move'])
+        status, data = self.call('POST', '/api/move', {'move': 'e2e5'})
+        self.assertEqual(status, 400)
+        self.assertIn('illegal', json.loads(data)['error'])
+        status, _ = self.call('POST', '/api/move', {'move': 'e4'})
+        self.assertEqual(status, 200)
+        wait_for(lambda: len(self.arena.moves) == 2)
+        state = json.loads(self.call('GET', '/api/state')[1])
+        self.assertEqual([m['san'] for m in state['moves']], ['e4', 'e5'])
+        self.assertTrue(state['human_to_move'])
+        status, _ = self.call('POST', '/api/resign', {})
+        self.assertEqual(status, 200)
+        state = json.loads(self.call('GET', '/api/state')[1])
+        self.assertEqual((state['status'], state['result'], state['reason']), ('finished', '0-1', 'White resigned'))
+        status, data = self.call('POST', '/api/resign', {})
+        self.assertEqual(status, 400)
 
 
 if __name__ == '__main__':

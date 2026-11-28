@@ -755,6 +755,10 @@ def make_handler(arena, token):
                     arena.stop()
                 elif self.path == '/api/key':
                     arena.set_key(body.get('key'))
+                elif self.path == '/api/move':
+                    arena.human_move(body.get('move'))
+                elif self.path == '/api/resign':
+                    arena.resign()
                 else:
                     return self.send(404, {'error': 'Not found'})
                 self.send(200, {'ok': True})
