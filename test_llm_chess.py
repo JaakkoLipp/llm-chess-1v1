@@ -165,7 +165,15 @@ class HumanPlayerTests(ArenaTestCase):
         arena.human_move(' g8f6 ')
         self.wait_human_turn(arena, 2)
         arena.human_move('e2-e4')
-        self.assertEqual([m['san'] for m in arena.moves], ['Nf3', 'Nf6', 'e4'])
+        self.wait_human_turn(arena, 3)
+        arena.human_move('E7E5')
+        self.wait_human_turn(arena, 4)
+        arena.human_move('Bc4')
+        self.wait_human_turn(arena, 5)
+        arena.human_move('Bc5')
+        self.wait_human_turn(arena, 6)
+        arena.human_move('0-0')
+        self.assertEqual([m['san'] for m in arena.moves], ['Nf3', 'Nf6', 'e4', 'e5', 'Bc4', 'Bc5', 'O-O'])
 
     def test_human_move_validation_messages(self):
         arena = self.make_arena(ScriptedProvider([]))

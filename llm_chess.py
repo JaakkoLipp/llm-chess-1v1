@@ -207,7 +207,8 @@ def parse_human_move(text, board):
     if not isinstance(text, str) or not 0 < len(text.strip()) <= 16:
         raise ValueError('Enter a move such as e4, Nf3 or e7e8q.')
     text = text.strip()
-    if re.fullmatch(r'[a-h][1-8][a-h][1-8][qrbn]?', text):
+    if re.fullmatch(r'[a-h][1-8][a-h][1-8][qrbn]?', text.lower()):
+        text = text.lower()
         move = chess.Move.from_uci(text)
         if move in board.legal_moves:
             return move
