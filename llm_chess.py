@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""One-file local LLM chess arena. Python 3.10+.
+"""One-file local chess arena: LLM vs LLM, human vs LLM, or human vs human. Python 3.10+.
 
-Install:  python -m pip install python-chess
+Install:  python -m pip install chess
 Run:      python llm_chess.py
 Demo:     python llm_chess.py --demo
 
-For real games enter an OpenRouter key in the local UI, or set OPENROUTER_API_KEY.
-Open http://127.0.0.1:8765. Model IDs are entered in the browser.
+For LLM players enter an OpenRouter key in the local UI, or set OPENROUTER_API_KEY.
+Open http://127.0.0.1:8765. Players and model IDs are chosen in the browser.
+Human players move by clicking the board or typing SAN/UCI (Nf3, e7e8q); human
+turns are untimed unless "Seconds / human turn" is set. A human may resign.
 PGN and JSON records are saved after every move in ./chess_games (configurable).
 Keys entered in the UI are kept in server memory only, never in game files.
 The app binds only to the local machine.
 
-Rules: three attempts per turn, all sharing one monotonic deadline. Illegal
+Rules for LLM turns: three attempts per turn, all sharing one monotonic deadline. Illegal
 moves forfeit after three attempts; API failures interrupt the match. A deadline
 expiry forfeits, except when the opponent has insufficient mating material.
 Claimable draws are accepted automatically. The default move cap is 0 (unlimited).
@@ -44,7 +46,7 @@ try:
     import chess.pgn
     import chess.svg
 except ImportError:
-    raise SystemExit('Missing dependency. Run: python -m pip install python-chess')
+    raise SystemExit('Missing dependency. Run: python -m pip install chess')
 
 
 class ApiError(Exception):
