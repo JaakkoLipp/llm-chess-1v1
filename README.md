@@ -17,6 +17,14 @@ Each side is either **LLM (OpenRouter)** (enter a model ID and reasoning effort)
 - **Human vs LLM**: click a piece, then one of the highlighted squares. You can also type a move in SAN (`Nf3`, `O-O`, `e8=Q`) or UCI (`g1f3`, `e7e8q`). A picker appears when a pawn promotes. The board is drawn from your side, and **Resign** is available at any time.
 - **Human vs human**: two people share the board (hot-seat). No API key needed. **Resign** applies to the side to move.
 
+### Takebacks and draw offers
+
+- **Take back** (under the board) undoes your last move. If the LLM has already replied, its reply is undone too. If the LLM is still thinking, its request is cancelled and any late reply is thrown away. OpenRouter may still bill a request that was already sent. In hot-seat games, Take back undoes the last move. To play without takebacks, untick **Allow takebacks**.
+- **Draw offers** work as in over-the-board chess: tick **Offer a draw with my move**, then move. The LLM answers on its next turn by accepting or by playing on.
+- An LLM playing a human may also offer a draw. An **Accept draw** / **Decline** banner appears; making a move also declines.
+- Offers are marked `(=)` in the move log.
+- LLM-vs-LLM games never include draw offers: those prompts are unchanged from v1.2.
+
 No key or credits? Run `python llm_chess.py --demo` and play against a random legal mover.
 
 ## Settings
@@ -28,7 +36,7 @@ No key or credits? Run `python llm_chess.py --demo` and play against a random le
 
 ## Files and options
 
-- PGN and JSON logs save to `chess_games/` after every move. Human moves are marked `"player": "human"`. The PGN records `WhitePlayer`/`BlackPlayer` tags.
+- PGN and JSON logs save to `chess_games/` after every move. Human moves are marked `"player": "human"`, and draw offers `"offer_draw": true`. Taken-back moves are kept in the JSON under `takebacks`. The PGN records `WhitePlayer`/`BlackPlayer` tags and a `Takebacks` count.
 - `--demo`: random legal moves without API calls.
 - `--port 8766`: use another port.
 - **Ctrl+C** stops the server. Refreshing the browser does not load an updated file; restart the server.
@@ -39,4 +47,4 @@ No key or credits? Run `python llm_chess.py --demo` and play against a random le
 python -m unittest -v test_llm_chess
 ```
 
-The tests use only the standard library and `chess`, and make no network calls. CI runs them on Python 3.10 and 3.13. The v1.2.0 plan and its critique are in [`docs/superpowers/plans/`](docs/superpowers/plans/2026-11-28-v1.2-human-vs-llm.md).
+The tests use only the standard library and `chess`, and make no network calls. CI runs them on Python 3.10 and 3.13. Version plans and their critiques are in [`docs/superpowers/plans/`](docs/superpowers/plans/).
