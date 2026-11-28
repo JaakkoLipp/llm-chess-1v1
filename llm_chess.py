@@ -401,7 +401,8 @@ class Arena:
         limit = self.config['human_seconds']
         self.deadline = time.monotonic() + limit if limit else None
         self.turn_limit = limit or None
-        self.reason = f'{side} to move (human)'
+        last = self.moves[-1] if self.moves else None
+        self.reason = f"{last['side']} played {last['san']}" if last else 'Waiting for the first move'
         while True:
             if self.stop_event.is_set() or self.status != 'running':
                 return False
@@ -641,53 +642,86 @@ HTML = r'''<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LLM Chess Arena</title><style>
 :root{color-scheme:dark;font-family:system-ui,sans-serif;background:#101917;color:#edf3ef}
-*{box-sizing:border-box}body{margin:0;padding:32px;max-width:1260px;margin-inline:auto}
-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:26px}h1{font-size:29px;margin:0}h2{font-size:17px;margin:0}p{color:#a9bcb2;font-size:14px;line-height:1.5}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;padding:32px;max-width:1260px;margin-inline:auto}
+header{display:flex;justify-content:space-between;align-items:center;margin-bottom:26px}h1{font-size:29px;margin:0}h2{font-size:17px;margin:0}h3{font-size:12px;margin:0;color:#dfeee5;letter-spacing:1px;text-transform:uppercase}p{color:#a9bcb2;font-size:14px;line-height:1.5}
 .tag{font-size:12px;color:#abd5bd;border:1px solid #3a5748;padding:6px 10px;border-radius:20px}
 .layout{display:grid;grid-template-columns:minmax(320px,1.2fr) minmax(320px,1fr);gap:24px}.panel{background:#192521;border:1px solid #30443a;border-radius:16px;padding:20px}
-.fields{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px}.small-fields{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:14px 0}
+.fields{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px}.side{display:grid;gap:10px;align-content:start}.small-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:14px 0}
 label{display:block;font-size:12px;color:#b2c7ba}input,select{width:100%;padding:11px;margin-top:6px;background:#101917;border:1px solid #40584b;border-radius:7px;color:#fff;min-width:0}input:focus,select:focus{outline:2px solid #94cba9}
 button,.download{border:1px solid #466050;border-radius:7px;background:#263c30;color:#eff8f1;padding:10px 16px;cursor:pointer;font:inherit;font-size:13px;text-decoration:none}
-button.primary{background:#acd6ba;color:#102519;border:0;font-weight:650}button:disabled{opacity:.4;cursor:not-allowed}.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-#board{max-width:560px;margin:0 auto}#board svg{display:block;width:100%;height:auto}.player{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:13px 5px;font-size:14px;overflow-wrap:anywhere}.player span{color:#a9bcb2;font-size:12px}
+button.primary{background:#acd6ba;color:#102519;border:0;font-weight:650}button.danger{border-color:#80513f;background:#3b2720}button:disabled{opacity:.4;cursor:not-allowed}.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#board{max-width:560px;margin:0 auto}#board svg{display:block;width:100%;height:auto}#board svg *{pointer-events:none}#board svg rect.square{pointer-events:auto}#board.interactive rect.square{cursor:pointer}
+.player{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:13px 5px;font-size:14px;overflow-wrap:anywhere}.player span{color:#a9bcb2;font-size:12px}
+.play{max-width:560px;margin:4px auto 0;display:grid;gap:10px}.play form{display:flex;gap:8px}.play input{margin-top:0}.play p{margin:0;font-size:13px}.promotion{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.promotion button{font-size:14px}.promotion span{font-size:13px;color:#a9bcb2}
 .clock{font-size:32px;font-variant-numeric:tabular-nums;font-weight:650}.status{display:flex;justify-content:space-between;align-items:center;margin:18px 0 8px;gap:12px}.status p{margin:5px 0}.bar{height:4px;background:#30443a;border-radius:5px;margin-bottom:20px;overflow:hidden}#fill{height:100%;background:#acd6ba;width:0;transition:width .1s linear}
 .log{max-height:300px;overflow:auto;margin:16px 0}table{width:100%;border-collapse:collapse;font-size:14px;text-align:left}th{color:#a8beb0;font-size:11px;text-transform:uppercase;letter-spacing:1px;position:sticky;top:0;background:#192521}td,th{padding:10px 7px;border-bottom:1px solid #30443a}td small{color:#a4b7ab;margin-left:8px;font-variant-numeric:tabular-nums}.empty{padding:32px 0;text-align:center;color:#8aa394}.notice{color:#e8bc82;min-height:20px;font-size:13px;margin:12px 0}details{margin-top:16px;font-size:13px;color:#a9bcb2}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto;font-size:11px}summary{cursor:pointer}.footnote{font-size:12px;margin-bottom:0}
-@media(max-width:800px){body{padding:18px}.layout{grid-template-columns:1fr}header{gap:10px}.fields{grid-template-columns:1fr}.small-fields{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:800px){body{padding:18px}.layout{grid-template-columns:1fr}header{gap:10px}.fields{grid-template-columns:1fr}}
 </style>
-<header><div><h1>LLM Chess Arena</h1><p>Two models. One board. Every move on the clock.</p></div><span class="tag" id="mode">LOCAL</span></header>
-<main class="layout"><section class="panel"><div class="player"><b id="blackLabel">Black</b><span>BLACK</span></div><div id="board" aria-label="Live chessboard"></div><div class="player"><b id="whiteLabel">White</b><span>WHITE</span></div></section>
-<section><div class="panel"><h2>OpenRouter 1v1</h2>
-<form id="connection" style="margin-top:16px"><label>OpenRouter API key<input id="api_key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your OpenRouter key" maxlength="1024" required></label><div class="actions" style="margin-top:10px"><button id="connect" type="submit">Use key for this session</button><span id="connectionStatus" class="footnote">Key required</span></div><p class="footnote">Kept in server memory for this session. Sent only to this local server and OpenRouter; never saved in game logs. Model requests use your OpenRouter credits.</p></form>
-<form id="setup"><div class="fields"><label>White model ID<input id="white" required placeholder="Enter an OpenRouter model ID" maxlength="200"></label><label>Black model ID<input id="black" required placeholder="Enter an OpenRouter model ID" maxlength="200"></label></div>
-<div class="fields"><label>White reasoning effort<select id="white_reasoning"><option value="default">Model default</option><option value="none">None</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label><label>Black reasoning effort<select id="black_reasoning"><option value="default">Model default</option><option value="none">None</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div>
-<p class="footnote">Choose an effort supported by each model. Model default leaves reasoning unchanged. Higher effort may need more tokens and a longer turn limit; reasoning usually shares the request's token budget.</p>
-<div class="small-fields"><label>Seconds / turn<input id="turn_seconds" type="number" value="120" min="1" max="600" required></label><label>Move cap (0 = none)<input id="max_moves" type="number" value="0" min="0" max="1000" required></label><label>Tokens / request<input id="max_tokens" type="number" value="8192" min="64" max="32768" required></label></div>
-<div class="actions"><button class="primary" id="start">Start game</button><button type="button" id="stop" disabled>Stop</button></div></form><div class="notice" id="notice" role="alert"></div>
-<p class="footnote">Starts from the standard position and plays automatically until a result. Retries share the turn deadline. Claimable draws are accepted automatically. Leave the move cap at 0 for a full match.</p></div>
+<header><div><h1>LLM Chess Arena</h1><p>Models or humans. One board. Every move on the clock.</p></div><span class="tag" id="mode">LOCAL</span></header>
+<main class="layout"><section class="panel"><div class="player"><b id="topName">Black</b><span id="topSide">BLACK</span></div><div id="board" aria-label="Live chessboard"></div><div class="player"><b id="bottomName">White</b><span id="bottomSide">WHITE</span></div>
+<div class="play" id="playBar" hidden><p id="playHint">Click a piece, then a highlighted square. Or type a move.</p>
+<div class="promotion" id="promotion" hidden><span>Promote to</span><button type="button" data-piece="q">Queen</button><button type="button" data-piece="r">Rook</button><button type="button" data-piece="b">Bishop</button><button type="button" data-piece="n">Knight</button><button type="button" id="promoCancel">Cancel</button></div>
+<form id="moveForm"><input id="typed" autocomplete="off" spellcheck="false" maxlength="16" placeholder="e4, Nf3, O-O or e7e8q" aria-label="Type your move"><button class="primary" type="submit">Play</button></form></div></section>
+<section><div class="panel"><h2>Match setup</h2>
+<form id="connection" style="margin-top:16px"><label>OpenRouter API key<input id="api_key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your OpenRouter key" maxlength="1024" required></label><div class="actions" style="margin-top:10px"><button id="connect" type="submit">Use key for this session</button><span id="connectionStatus" class="footnote">Key required</span></div><p class="footnote">Needed only for LLM players. Kept in server memory for this session. Sent only to this local server and OpenRouter; never saved in game logs. Model requests use your OpenRouter credits.</p></form>
+<form id="setup"><div class="fields">
+<div class="side"><h3>White</h3><label>White player<select id="white_player"><option value="llm">LLM (OpenRouter)</option><option value="human">Human</option></select></label><label id="whiteModelRow">White model ID<input id="white" required placeholder="Enter an OpenRouter model ID" maxlength="200"></label><label id="whiteReasoningRow">White reasoning effort<select id="white_reasoning"><option value="default">Model default</option><option value="none">None</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div>
+<div class="side"><h3>Black</h3><label>Black player<select id="black_player"><option value="llm">LLM (OpenRouter)</option><option value="human">Human</option></select></label><label id="blackModelRow">Black model ID<input id="black" required placeholder="Enter an OpenRouter model ID" maxlength="200"></label><label id="blackReasoningRow">Black reasoning effort<select id="black_reasoning"><option value="default">Model default</option><option value="none">None</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div></div>
+<p class="footnote" id="reasoningNote">Choose an effort supported by each model. Model default leaves reasoning unchanged. Higher effort may need more tokens and a longer turn limit; reasoning usually shares the request's token budget.</p>
+<div class="small-fields"><label id="llmSecondsRow">Seconds / LLM turn<input id="turn_seconds" type="number" value="120" min="1" max="600" required></label><label id="humanSecondsRow">Seconds / human turn (0 = untimed)<input id="human_seconds" type="number" value="0" min="0" max="3600" required></label><label>Move cap (0 = none)<input id="max_moves" type="number" value="0" min="0" max="1000" required></label><label id="tokensRow">Tokens / request<input id="max_tokens" type="number" value="8192" min="64" max="32768" required></label></div>
+<div class="actions"><button class="primary" id="start">Start game</button><button type="button" id="stop" disabled>Stop</button><button type="button" class="danger" id="resign" hidden>Resign</button></div></form><div class="notice" id="notice" role="alert"></div>
+<p class="footnote">Starts from the standard position and plays automatically until a result. LLM retries share the LLM turn deadline. Human turns are untimed unless you set a limit; running out of time loses. Claimable draws are accepted automatically. Leave the move cap at 0 for a full match.</p></div>
 <div class="panel" style="margin-top:18px"><div class="status"><div><h2 id="status" aria-live="polite">Ready</h2><p id="reason">Connecting to the local server…</p></div><div class="clock" id="clock">—</div></div><div class="bar"><div id="fill"></div></div>
 <div class="log" id="log"><div class="empty">The first move will appear here.</div></div>
 <div class="actions"><button id="pgn" type="button">Download PGN</button><button id="json" type="button">Download JSON log</button></div><details><summary>Request details &amp; errors</summary><pre id="details">No requests yet.</pre></details></div></section></main>
 <script>
 const token='__TOKEN__';const $=id=>document.getElementById(id);
-let current=null,receivedAt=0,lastBoard='',lastMoves='',lastAttempts='',notice='',initialized=false;
+const FIELDS=['white_player','black_player','white','black','white_reasoning','black_reasoning','turn_seconds','human_seconds','max_moves','max_tokens'];
+let current=null,receivedAt=0,lastBoard='',lastMoves='',lastAttempts='',notice='',initialized=false,selected=null,promo=null,turnKey='';
 async function api(path,body){const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'X-Arena-Token':token,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});if(!r.ok){const e=await r.json();throw new Error(e.error||'Request failed')}return r;}
+const cap=t=>t.charAt(0).toUpperCase()+t.slice(1);
+function needsKey(){return $('white_player').value==='llm'||$('black_player').value==='llm';}
+function syncPlayers(){for(const side of ['white','black']){const human=$(side+'_player').value==='human';$(side+'ModelRow').hidden=human;$(side+'ReasoningRow').hidden=human;$(side).required=!human;}
+const llm=needsKey(),human=$('white_player').value==='human'||$('black_player').value==='human';for(const id of ['reasoningNote','llmSecondsRow','tokensRow'])$(id).hidden=!llm;$('humanSecondsRow').hidden=!human;}
+function squareOf(el){const rect=el&&el.closest?el.closest('rect.square'):null;return rect?[...rect.classList].find(c=>/^[a-h][1-8]$/.test(c))||null:null;}
+function rectFor(sq){return $('board').querySelector('rect.square.'+sq);}
+function decorate(){const svg=$('board').querySelector('svg');if(!svg)return;svg.querySelectorAll('[data-deco]').forEach(e=>e.remove());svg.querySelectorAll('rect.square').forEach(r=>r.style.fill='');
+const live=!!(current&&current.human_to_move);$('board').classList.toggle('interactive',live);if(!live||!selected)return;
+const from=rectFor(selected);if(from)from.style.fill='#9fc27a';const done=new Set();
+for(const uci of current.legal_moves){const to=uci.slice(2,4);if(!uci.startsWith(selected)||done.has(to))continue;done.add(to);const r=rectFor(to);if(!r)continue;const size=parseFloat(r.getAttribute('width'));const c=document.createElementNS('http://www.w3.org/2000/svg','circle');c.setAttribute('cx',parseFloat(r.getAttribute('x'))+size/2);c.setAttribute('cy',parseFloat(r.getAttribute('y'))+size/2);c.setAttribute('r',size*.17);c.setAttribute('fill','rgba(16,37,25,.5)');c.setAttribute('data-deco',to);svg.append(c);}}
+function clearSelection(){selected=null;promo=null;$('promotion').hidden=true;decorate();}
+async function refresh(){try{render(await(await api('/api/state')).json());}catch(e){}}
+async function play(move){notice='';try{await api('/api/move',{move});$('typed').value='';clearSelection();await refresh();}catch(e){notice=e.message;$('notice').textContent=notice;}}
 function render(s){current=s;receivedAt=performance.now();$('mode').textContent=(s.demo?'DEMO · RANDOM MOVES':'OPENROUTER · 1v1')+' · v'+s.app_version;
-$('connection').hidden=s.demo;$('connectionStatus').textContent=s.key_ready?'Key loaded · verified when a match starts':'Key required';$('connect').disabled=!s.can_start;$('api_key').disabled=!s.can_start;
-if(!initialized){for(const k of ['white','black','white_reasoning','black_reasoning','turn_seconds','max_moves','max_tokens']){if(s.config[k]!==undefined)$(k).value=s.config[k];else if((k==='white'||k==='black')&&s.demo)$(k).value='demo/random-legal';}initialized=true;}
-if(s.svg!==lastBoard){$('board').innerHTML=s.svg;lastBoard=s.svg;}
-$('whiteLabel').textContent=s.config.white||'White';$('blackLabel').textContent=s.config.black||'Black';
-$('status').textContent=s.status==='running'?s.active+' to move':(s.result==='*'?s.status.charAt(0).toUpperCase()+s.status.slice(1):'Game over · '+s.result);
-$('reason').textContent=s.reason;$('start').disabled=!s.can_start||!s.key_ready;$('start').textContent=s.id?'New game':'Start game';$('stop').disabled=s.status!=='running';
+if(!initialized){for(const k of FIELDS){const side=k==='white'||k==='black'?k:null;const human=side&&s.config[side+'_player']==='human';if(s.config[k]!==undefined&&!human)$(k).value=s.config[k];else if(side&&s.demo)$(k).value='demo/random-legal';}syncPlayers();initialized=true;}
+$('connection').hidden=s.demo;$('connectionStatus').textContent=s.key_ready?'Key loaded · verified when a match starts':(needsKey()?'Key required for LLM players':'Not needed for human-only games');$('connect').disabled=!s.can_start;$('api_key').disabled=!s.can_start;
+const key=s.id+':'+s.moves.length+':'+s.status+':'+s.human_to_move;if(key!==turnKey){turnKey=key;selected=null;promo=null;$('promotion').hidden=true;}
+if(s.svg!==lastBoard){$('board').innerHTML=s.svg;lastBoard=s.svg;}decorate();
+const top=s.orientation==='black'?'white':'black',bottom=top==='white'?'black':'white';
+$('topName').textContent=s.config[top]||cap(top);$('topSide').textContent=top.toUpperCase();$('bottomName').textContent=s.config[bottom]||cap(bottom);$('bottomSide').textContent=bottom.toUpperCase();
+const humans=Object.values(s.player_types).filter(p=>p==='human').length;
+$('status').textContent=s.status==='running'?(s.human_to_move&&humans===1?'Your move · '+s.active:s.active+' to move'):(s.result==='*'?cap(s.status):'Game over · '+s.result);
+$('reason').textContent=s.reason;$('start').disabled=!s.can_start||(needsKey()&&!s.key_ready);$('start').textContent=s.id?'New game':'Start game';$('stop').disabled=s.status!=='running';
+$('resign').hidden=!s.resign_side;if(s.resign_side)$('resign').textContent='Resign as '+s.resign_side;
+$('playBar').hidden=!s.human_to_move;$('playHint').textContent=(humans===2?s.active+' to move. ':'')+'Click a piece, then a highlighted square. Or type a move.';
 document.querySelectorAll('#setup input, #setup select').forEach(e=>e.disabled=!s.can_start);
-$('notice').textContent=notice||s.storage_error||(!s.key_ready?'Add your OpenRouter key, choose both models, then start the match.':'');
+$('notice').textContent=notice||s.storage_error||(!s.key_ready&&needsKey()?'Add your OpenRouter key, or set both players to Human.':'');
 const signature=JSON.stringify(s.moves);if(signature!==lastMoves){lastMoves=signature;const log=$('log');log.replaceChildren();if(!s.moves.length){const e=document.createElement('div');e.className='empty';e.textContent='The first move will appear here.';log.append(e);}else{const table=document.createElement('table');table.innerHTML='<thead><tr><th>Move</th><th>White</th><th>Black</th></tr></thead>';const body=document.createElement('tbody');for(let i=0;i<s.moves.length;i+=2){const tr=document.createElement('tr');const number=document.createElement('td');number.textContent=i/2+1;tr.append(number);for(const move of [s.moves[i],s.moves[i+1]]){const td=document.createElement('td');if(move){td.textContent=move.san;td.title=move.model+' · '+move.uci;const timing=document.createElement('small');timing.textContent=move.seconds.toFixed(1)+'s';td.append(timing);}else{td.textContent='—';}tr.append(td);}body.append(tr);}table.append(body);log.append(table);log.scrollTop=log.scrollHeight;}}
 const attempts=JSON.stringify(s.attempts);if(attempts!==lastAttempts){lastAttempts=attempts;$('details').textContent=s.attempts.length?JSON.stringify(s.attempts,null,2):'No requests yet.';}
 $('pgn').disabled=!s.id;$('json').disabled=!s.id;}
 async function poll(){try{render(await(await api('/api/state')).json());}catch(e){$('notice').textContent='Connection lost: '+e.message;$('start').disabled=true;$('stop').disabled=true;current=null;$('clock').textContent='—';}setTimeout(poll,350);}
-setInterval(()=>{if(!current)return;const r=current.remaining;if(r===null){$('clock').textContent='—';$('fill').style.width='0';return;}const left=Math.max(0,r-(performance.now()-receivedAt)/1000);$('clock').textContent=left.toFixed(1)+'s';$('fill').style.width=(100*left/current.config.turn_seconds)+'%';$('fill').style.background=left<5?'#e8a177':'#acd6ba';},80);
+setInterval(()=>{if(!current)return;const r=current.remaining;if(r===null){$('clock').textContent=current.human_to_move?'∞':'—';$('fill').style.width='0';return;}const left=Math.max(0,r-(performance.now()-receivedAt)/1000);const limit=current.turn_limit||current.config.turn_seconds;$('clock').textContent=left.toFixed(1)+'s';$('fill').style.width=(100*left/limit)+'%';$('fill').style.background=left<5?'#e8a177':'#acd6ba';},80);
+$('board').addEventListener('click',e=>{if(!current||!current.human_to_move||promo)return;const sq=squareOf(e.target);if(!sq)return;
+if(selected){const matches=current.legal_moves.filter(u=>u.slice(0,4)===selected+sq);if(matches.length===1){play(matches[0]);return;}if(matches.length>1){promo=selected+sq;$('promotion').hidden=false;$('promotion').querySelector('button').focus();return;}}
+selected=sq!==selected&&current.legal_moves.some(u=>u.startsWith(sq))?sq:null;decorate();});
+document.querySelectorAll('#promotion [data-piece]').forEach(b=>b.onclick=()=>{if(promo)play(promo+b.dataset.piece);});
+$('promoCancel').onclick=clearSelection;
+$('moveForm').onsubmit=e=>{e.preventDefault();play($('typed').value);};
+for(const side of ['white','black'])$(side+'_player').onchange=()=>{syncPlayers();if(current)render(current);};
 $('connection').onsubmit=async e=>{e.preventDefault();notice='';$('connect').disabled=true;try{await api('/api/key',{key:$('api_key').value});$('api_key').value='';render(await(await api('/api/state')).json());}catch(e){notice=e.message;}};
-$('setup').onsubmit=async e=>{e.preventDefault();notice='';$('start').disabled=true;const body={};for(const k of ['white','black','white_reasoning','black_reasoning','turn_seconds','max_moves','max_tokens'])body[k]=$(k).value;try{await api('/api/start',body);}catch(e){notice=e.message;}};
+$('setup').onsubmit=async e=>{e.preventDefault();notice='';$('start').disabled=true;const body={};for(const k of FIELDS)body[k]=$(k).value;try{await api('/api/start',body);await refresh();}catch(e){notice=e.message;}};
 $('stop').onclick=async()=>{try{await api('/api/stop',{});}catch(e){notice=e.message;}};
+$('resign').onclick=async()=>{if(!current||!current.resign_side||!confirm('Resign as '+current.resign_side+'?'))return;try{await api('/api/resign',{});await refresh();}catch(e){notice=e.message;}};
 for(const ext of ['pgn','json'])$(ext).onclick=async()=>{try{const r=await api('/api/export/'+ext);const url=URL.createObjectURL(await r.blob());const a=document.createElement('a');a.href=url;a.download=(current.id||'chess')+'.'+ext;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){notice=e.message;}};
 poll();</script></html>'''
 
