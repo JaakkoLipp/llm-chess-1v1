@@ -59,6 +59,10 @@ class Cancelled(Exception):
     pass
 
 
+class TurnAbandoned(Exception):
+    """The position changed (takeback) while an LLM request was in flight."""
+
+
 APP_VERSION = '1.2.0'
 REASONING_EFFORTS = ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 PLAYER_TYPES = ('llm', 'human')
@@ -104,7 +108,12 @@ class RequestControl:
             connection.close()
 
 
-def openrouter(config, board, history, feedback, remaining, control):
+def build_prompt(board, history, feedback, situation):
+    """The move request sent to an LLM.
+
+    situation: {'opponent_human': bool, 'draw_offered': bool}. With both False the
+    text is exactly the v1.2 prompt, so LLM-vs-LLM games stay comparable.
+    """
     color = 'White' if board.turn else 'Black'
     prompt = (
         f'You are playing {color}. Choose the strongest legal chess move.\n'
@@ -114,8 +123,19 @@ def openrouter(config, board, history, feedback, remaining, control):
         'Reply only with a JSON object such as {"move":"e2e4"}. '
         'Use a legal UCI move, including a promotion suffix when required.'
     )
+    if situation.get('opponent_human'):
+        prompt += ('\nYour opponent is a human. You may offer a draw by adding "offer_draw": true, '
+                   'for example {"move":"e2e4","offer_draw":true}.')
+    if situation.get('draw_offered'):
+        prompt += ('\nYour opponent has offered a draw. To accept, reply only {"draw":"accept"}. '
+                   'To decline, reply with your move as usual.')
     if feedback:
         prompt += '\nPrevious attempt failed: ' + feedback
+    return prompt
+
+
+def openrouter(config, board, history, feedback, remaining, control, situation):
+    prompt = build_prompt(board, history, feedback, situation)
     payload = {
         'model': config['white'] if board.turn else config['black'],
         'messages': [{'role': 'user', 'content': prompt}],
@@ -158,11 +178,14 @@ def openrouter(config, board, history, feedback, remaining, control):
         connection.close()
 
 
-def demo_provider(config, board, history, feedback, remaining, control):
+def demo_provider(config, board, history, feedback, remaining, control, situation):
     if control.event.wait(1.2):
         raise Cancelled()
-    return {'content': json.dumps({'move': random.choice(list(board.legal_moves)).uci()}),
-            'usage': {}, 'model': 'demo/random-legal'}
+    if situation.get('draw_offered') and random.random() < .5:
+        reply = {'draw': 'accept'}
+    else:
+        reply = {'move': random.choice(list(board.legal_moves)).uci()}
+    return {'content': json.dumps(reply), 'usage': {}, 'model': 'demo/random-legal'}
 
 
 def parse_move(content, board):
@@ -244,6 +267,56 @@ def response_move(response, board):
         raise
 
 
+def json_objects(content):
+    """JSON objects in a reply: the whole text, or objects embedded in prose/fences."""
+    if not isinstance(content, str):
+        return []
+    text = content.strip()
+    if text.startswith('```'):
+        text = re.sub(r'^```(?:json)?\s*|\s*```$', '', text, flags=re.IGNORECASE).strip()
+    try:
+        value = json.loads(text)
+        return [value] if isinstance(value, dict) else []
+    except json.JSONDecodeError:
+        pass
+    found, decoder = [], json.JSONDecoder()
+    for match in re.finditer(r'\{', text):
+        try:
+            value, _ = decoder.raw_decode(text, match.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            found.append(value)
+    return found
+
+
+def reply_accepts_draw(content):
+    return any(isinstance(obj.get('draw'), str) and obj['draw'].strip().lower() == 'accept'
+               for obj in json_objects(content))
+
+
+def reply_offers_draw(content):
+    return any(obj.get('offer_draw') is True or str(obj.get('offer_draw')).lower() == 'true'
+               for obj in json_objects(content))
+
+
+def response_reply(response, board, situation):
+    """Interpret an LLM reply as (move, accepts_draw, offers_draw); ValueError if invalid.
+
+    Accepting needs a pending offer; offering is only honoured against a human.
+    """
+    content = response.get('content')
+    if situation.get('draw_offered') and reply_accepts_draw(content):
+        return None, True, False
+    try:
+        move = response_move(response, board)
+    except ValueError:
+        if reply_accepts_draw(content):
+            raise ValueError('There is no draw offer to accept. Reply with your move.') from None
+        raise
+    return move, False, bool(situation.get('opponent_human')) and reply_offers_draw(content)
+
+
 class Arena:
     def __init__(self, directory, provider=openrouter, demo=False):
         self.directory = Path(directory)
@@ -266,6 +339,11 @@ class Arena:
         self.turn_limit = None
         self.turn_started = None
         self.storage_error = None
+        # Bumped on every move and takeback; work started on an older value is stale.
+        self.position_serial = 0
+        self.turn_cancel = threading.Event()
+        self.draw_offer = None  # {'by': 'White'|'Black', 'serial': position_serial after the offer}
+        self.takebacks = []
 
     def set_key(self, value):
         with self.lock:
@@ -311,6 +389,10 @@ class Arena:
                 if not math.isfinite(value) or not low <= value <= high or not value.is_integer():
                     raise ValueError(f'{key} must be an integer from {low} to {high}.')
                 config[key] = int(value)
+            takebacks = values.get('takebacks', True)
+            if not isinstance(takebacks, bool):
+                raise ValueError('Invalid takebacks setting; use true or false.')
+            config['takebacks'] = takebacks
             needs_key = any(config[side + '_player'] == 'llm' for side in SIDES)
             if (needs_key and not self.demo and self.provider is openrouter
                     and not os.environ.get('OPENROUTER_API_KEY', '').strip()):
@@ -319,10 +401,13 @@ class Arena:
             self.board = chess.Board()
             self.config = config
             self.game_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(3)
-            self.moves, self.attempts = [], []
-            self.status, self.reason, self.result = 'running', 'Starting game', '*'
+            self.moves, self.attempts, self.takebacks = [], [], []
+            self.status, self.reason, self.result = 'running', 'Game started', '*'
             self.deadline, self.turn_limit, self.storage_error = None, None, None
             self.turn_started = time.monotonic()
+            self.position_serial += 1
+            self.turn_cancel = threading.Event()
+            self.draw_offer = None
             self.stop_event = threading.Event()
             self._save()
             if self.storage_error:
@@ -354,8 +439,53 @@ class Arena:
             return 'White' if self.board.turn else 'Black'
         return humans[0] if humans else None
 
-    def human_move(self, text):
+    def _pending_offer(self):
+        """Side whose draw offer is open (valid until the opponent's next move), else None."""
+        offer = self.draw_offer
+        if self.status == 'running' and offer and offer['serial'] == self.position_serial:
+            return offer['by']
+        return None
+
+    def _takeback_plan(self):
+        """(plies, side) that Take back would undo, or (0, reason it is unavailable)."""
+        if self.status != 'running':
+            return 0, 'No game is running.'
+        humans = [side for side in ('White', 'Black') if self._player(side) == 'human']
+        if not humans:
+            return 0, 'Takebacks are only for games with a human player.'
+        if not self.config.get('takebacks', True):
+            return 0, 'Takebacks are off for this game.'
+        if len(humans) == 2:
+            return (1, self.moves[-1]['side']) if self.moves else (0, 'Nothing to take back yet.')
+        for index in range(len(self.moves) - 1, -1, -1):
+            if self.moves[index]['side'] == humans[0]:
+                return len(self.moves) - index, humans[0]
+        return 0, 'Nothing to take back yet: you have not moved.'
+
+    def _commit_move(self, move, side, player, model, seconds, offer_draw=False, usage=None):
+        """Push a move with its log entry (caller holds the lock). Returns its SAN."""
+        san = self.board.san(move)
+        self.board.push(move)
+        entry = {'ply': len(self.moves) + 1, 'side': side, 'player': player, 'model': model,
+                 'san': san, 'uci': move.uci(), 'seconds': round(seconds, 3), 'fen': self.board.fen()}
+        if usage is not None:
+            entry['usage'] = usage
+        if offer_draw:
+            entry['offer_draw'] = True
+        self.moves.append(entry)
+        self.position_serial += 1
+        self.draw_offer = {'by': side, 'serial': self.position_serial} if offer_draw else None
+        self.turn_started = time.monotonic()
+        self.deadline, self.turn_limit = None, None
+        self.reason = f'{side} played {san}' + (' and offers a draw' if offer_draw else '')
+        self._save()
+        self.turn_changed.notify_all()
+        return san
+
+    def human_move(self, text, offer_draw=False):
         """Apply a human player's move to the live game, or raise ValueError."""
+        if not isinstance(offer_draw, bool):
+            raise ValueError('offer_draw must be true or false.')
         with self.lock:
             if self.status != 'running' or not (self.worker and self.worker.is_alive()):
                 raise ValueError('No game is running. Start a new game first.')
@@ -369,17 +499,51 @@ class Arena:
             if self.deadline is not None and time.monotonic() >= self.deadline:
                 raise ValueError('Time is up for this move.')
             move = parse_human_move(text, self.board)
-            san = self.board.san(move)
-            self.board.push(move)
-            now = time.monotonic()
-            self.moves.append({'ply': len(self.moves) + 1, 'side': side, 'player': 'human',
-                               'model': HUMAN_LABEL, 'san': san, 'uci': move.uci(),
-                               'seconds': round(now - self.turn_started, 3), 'fen': self.board.fen()})
-            self.turn_started = now
+            self._commit_move(move, side, 'human', HUMAN_LABEL,
+                              time.monotonic() - self.turn_started, offer_draw)
+
+    def takeback(self):
+        """Undo the human's latest move (and any reply to it); cancels an in-flight LLM turn."""
+        with self.lock:
+            count, side = self._takeback_plan()
+            if not count:
+                raise ValueError(side)
+            undone = self.moves[-count:]
+            for _ in range(count):
+                self.board.pop()
+            del self.moves[-count:]
+            self.takebacks.append({'by': side, 'ply': len(self.moves) + 1,
+                                   'undone': [{key: m[key] for key in ('ply', 'side', 'san', 'uci')}
+                                              for m in undone]})
+            self.position_serial += 1
+            self.turn_cancel.set()
+            self.draw_offer = None
             self.deadline, self.turn_limit = None, None
-            self.reason = f'{side} played {san}'
+            self.turn_started = time.monotonic()
+            self.reason = f"{side} took back {' '.join(m['san'] for m in undone)}"
             self._save()
             self.turn_changed.notify_all()
+
+    def answer_draw(self, action):
+        """Accept or decline the opponent's open draw offer on a human's turn."""
+        if action not in ('accept', 'decline'):
+            raise ValueError('Invalid draw action; use accept or decline.')
+        with self.lock:
+            if self.status != 'running':
+                raise ValueError('No game is running.')
+            side = 'White' if self.board.turn else 'Black'
+            if self._player(side) != 'human':
+                raise ValueError(f'It is not your turn: {side} ({self.config[side.lower()]}) is to move.')
+            offer = self._pending_offer()
+            if offer is None or offer == side:
+                raise ValueError('There is no draw offer to answer.')
+            if action == 'accept':
+                self._finish('finished', '1/2-1/2', f'Draw by agreement ({side} accepted)')
+                self.turn_changed.notify_all()
+            else:
+                self.draw_offer = None
+                self.reason = f'{side} declined the draw offer'
+                self._save()
 
     def resign(self):
         with self.lock:
@@ -396,20 +560,18 @@ class Arena:
     def _await_human(self, side):
         """Wait, holding the lock between checks, until the side to move (a human) moves.
 
-        Returns True after a move; False when the game ended (stop, resign, time).
+        Returns True after a move or takeback; False when the game ended.
         The caller must hold self.lock and must have checked the turn in the same
         critical section, so a fast human move cannot slip in unobserved.
         """
-        ply = len(self.moves)
+        serial = self.position_serial
         limit = self.config['human_seconds']
         self.deadline = time.monotonic() + limit if limit else None
         self.turn_limit = limit or None
-        last = self.moves[-1] if self.moves else None
-        self.reason = f"{last['side']} played {last['san']}" if last else 'Waiting for the first move'
         while True:
             if self.stop_event.is_set() or self.status != 'running':
                 return False
-            if len(self.moves) != ply:
+            if self.position_serial != serial:  # a move or a takeback
                 return True
             timeout = .5
             if self.deadline is not None:
@@ -432,9 +594,11 @@ class Arena:
         else:
             self._finish('finished', '1-0' if winner else '0-1', reason)
 
-    def _request(self, board, history, feedback, deadline):
+    def _request(self, board, history, feedback, deadline, situation, cancel):
         if self.stop_event.is_set():
             raise Cancelled()
+        if cancel.is_set():
+            raise TurnAbandoned()
         if time.monotonic() >= deadline:
             raise TimeoutError()
         result_queue = queue.Queue(maxsize=1)
@@ -448,7 +612,7 @@ class Arena:
                 if remaining <= 0:
                     raise TimeoutError()
                 result = self.provider(self.config, board, history, feedback,
-                                       remaining, control)
+                                       remaining, control, situation)
                 result_queue.put((True, result))
             except Exception as exc:
                 result_queue.put((False, exc))
@@ -458,6 +622,8 @@ class Arena:
             while True:
                 if self.stop_event.is_set():
                     raise Cancelled()
+                if cancel.is_set():
+                    raise TurnAbandoned()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError()
@@ -507,20 +673,28 @@ class Arena:
                 board = self.board.copy()
                 history = [m['san'] for m in self.moves]
                 model = self.config[side.lower()]
+                other = 'Black' if side == 'White' else 'White'
+                situation = {'opponent_human': self._player(other) == 'human',
+                             'draw_offered': self._pending_offer() == other}
+                serial = self.position_serial
+                cancel = self.turn_cancel = threading.Event()
                 started = time.monotonic()
                 deadline = started + self.config['turn_seconds']
                 self.deadline, self.turn_limit = deadline, self.config['turn_seconds']
-                self.reason = side + ' is thinking'
+                self.reason = side + (' is considering a draw offer' if situation['draw_offered'] else ' is thinking')
             feedback = ''
             for attempt in range(1, 4):
                 response, failure, move = {}, None, None
+                accepted, offered = False, False
                 api_failure, api_retryable = False, False
                 attempt_started = time.monotonic()
                 try:
-                    response = self._request(board, history, feedback, deadline)
-                    move = response_move(response, board)
+                    response = self._request(board, history, feedback, deadline, situation, cancel)
+                    move, accepted, offered = response_reply(response, board, situation)
                 except Cancelled:
                     return
+                except TurnAbandoned:
+                    failure = 'Cancelled: takeback'
                 except TimeoutError:
                     failure = 'Turn deadline exceeded'
                 except ValueError as exc:
@@ -532,6 +706,13 @@ class Arena:
                 with self.lock:
                     if self.stop_event.is_set() or self.status != 'running':
                         return
+                    if self.position_serial != serial:
+                        # A takeback changed the position: never apply this reply.
+                        self.attempts.append({'ply': len(self.moves) + 1, 'side': side, 'model': model,
+                                              'attempt': attempt, 'seconds': round(time.monotonic() - attempt_started, 3),
+                                              'response': response, 'error': 'Discarded: position changed by a takeback'})
+                        self._save()
+                        break
                     elapsed = time.monotonic() - started
                     timed_out = time.monotonic() >= deadline
                     if timed_out:
@@ -543,16 +724,11 @@ class Arena:
                     if timed_out:
                         self._forfeit(side + ' lost on time')
                         return
+                    if accepted:
+                        self._finish('finished', '1/2-1/2', f'Draw by agreement ({side} accepted)')
+                        return
                     if move is not None:
-                        san = self.board.san(move)
-                        self.board.push(move)
-                        self.moves.append({'ply': len(self.moves) + 1, 'side': side, 'player': 'llm',
-                                           'model': model, 'san': san, 'uci': move.uci(),
-                                           'seconds': round(elapsed, 3), 'fen': self.board.fen(),
-                                           'usage': response.get('usage', {})})
-                        self.turn_started = time.monotonic()
-                        self.deadline, self.turn_limit = None, None
-                        self._save()
+                        self._commit_move(move, side, 'llm', model, elapsed, offered, response.get('usage', {}))
                         break
                     # Only transport/provider errors are API failures; malformed moves are forfeits.
                     is_api = api_failure
@@ -589,17 +765,20 @@ class Arena:
                     game.headers[side.capitalize() + 'ReasoningEffort'] = self.config.get(side + '_reasoning', 'default')
             if 'human' in players.values():
                 game.headers['HumanTimeControl'] = human_control
+            if self.takebacks:
+                game.headers['Takebacks'] = str(len(self.takebacks))
         node = game
         for record in self.moves:
             node = node.add_variation(chess.Move.from_uci(record['uci']))
-            node.comment = f"Time taken: {record['seconds']:.3f}s"
+            node.comment = f"Time taken: {record['seconds']:.3f}s" + (' Draw offered.' if record.get('offer_draw') else '')
         node.comment = (node.comment + ' ' + self.reason).strip()
         return str(game) + '\n'
 
     def record(self):
         return {'app_version': APP_VERSION, 'id': self.game_id, 'demo': self.demo, 'config': self.config,
                 'status': self.status, 'result': self.result, 'reason': self.reason,
-                'fen': self.board.fen(), 'moves': self.moves, 'attempts': self.attempts}
+                'fen': self.board.fen(), 'moves': self.moves, 'attempts': self.attempts,
+                'takebacks': self.takebacks}
 
     def _save(self):
         if not self.game_id:
@@ -622,7 +801,13 @@ class Arena:
             # Draw from Black's side only when Black is the sole human player.
             orientation = 'black' if players == {'white': 'llm', 'black': 'human'} else 'white'
             human_to_move = self._human_to_move()
-            state.update({'remaining': max(0, self.deadline - time.monotonic()) if self.deadline else None,
+            active = 'White' if self.board.turn else 'Black'
+            offer = self._pending_offer()
+            state.update({'can_takeback': self._takeback_plan()[0] > 0,
+                          'takebacks_allowed': bool(self.config.get('takebacks', True)) and 'human' in players.values(),
+                          'draw_offer': offer,
+                          'can_offer_draw': human_to_move,
+                          'can_answer_draw': human_to_move and offer is not None and offer != active,'remaining': max(0, self.deadline - time.monotonic()) if self.deadline else None,
                           'turn_limit': self.turn_limit,
                           'active': 'White' if self.board.turn else 'Black',
                           'player_types': players,
@@ -793,7 +978,11 @@ def make_handler(arena, token):
                 elif self.path == '/api/key':
                     arena.set_key(body.get('key'))
                 elif self.path == '/api/move':
-                    arena.human_move(body.get('move'))
+                    arena.human_move(body.get('move'), body.get('offer_draw', False))
+                elif self.path == '/api/takeback':
+                    arena.takeback()
+                elif self.path == '/api/draw':
+                    arena.answer_draw(body.get('action'))
                 elif self.path == '/api/resign':
                     arena.resign()
                 else:

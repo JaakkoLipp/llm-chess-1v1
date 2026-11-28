@@ -15,25 +15,34 @@ import unittest
 import chess
 
 import llm_chess
-from llm_chess import Arena, parse_move
+from llm_chess import Arena, build_prompt, parse_move, response_reply
 
 
 class ScriptedProvider:
-    """Provider that replies with the given UCI moves in order (one per request)."""
+    """Provider that replies in order, one reply per request.
 
-    def __init__(self, moves, delay=0.0):
-        self.moves = list(moves)
+    A str reply is a UCI move ({"move": ...}); a dict reply is sent as its JSON.
+    Records the situation and feedback each request saw.
+    """
+
+    def __init__(self, replies, delay=0.0):
+        self.replies = list(replies)
         self.delay = delay
         self.calls = 0
+        self.situations = []
+        self.feedback = []
         self.lock = threading.Lock()
 
-    def __call__(self, config, board, history, feedback, remaining, control):
+    def __call__(self, config, board, history, feedback, remaining, control, situation):
         if self.delay and control.event.wait(self.delay):
             raise llm_chess.Cancelled()
         with self.lock:
             self.calls += 1
-            move = self.moves.pop(0) if self.moves else 'a1a1'
-        return {'content': json.dumps({'move': move}), 'usage': {}, 'model': 'test/scripted'}
+            self.situations.append(dict(situation))
+            self.feedback.append(feedback)
+            reply = self.replies.pop(0) if self.replies else 'a1a1'
+        payload = reply if isinstance(reply, dict) else {'move': reply}
+        return {'content': json.dumps(payload), 'usage': {}, 'model': 'test/scripted'}
 
 
 def wait_for(predicate, timeout=5.0, message='condition not met'):
@@ -71,6 +80,10 @@ class ArenaTestCase(unittest.TestCase):
     def wait_finished(self, arena, timeout=5.0):
         wait_for(lambda: arena.status != 'running' and not arena.worker.is_alive(), timeout,
                  f'game did not finish (status={arena.status}, reason={arena.reason})')
+
+    def wait_human_turn(self, arena, ply):
+        wait_for(lambda: len(arena.moves) == ply and arena.snapshot()['human_to_move'],
+                 message=f'human turn at ply {ply} never arrived ({arena.reason})')
 
     def saved_record(self, arena):
         path = os.path.join(self.tmp.name, arena.game_id + '.json')
@@ -138,10 +151,6 @@ HOT_SEAT = {'white_player': 'human', 'black_player': 'human'}
 
 
 class HumanPlayerTests(ArenaTestCase):
-    def wait_human_turn(self, arena, ply):
-        wait_for(lambda: len(arena.moves) == ply and arena.snapshot()['human_to_move'],
-                 message=f'human turn at ply {ply} never arrived ({arena.reason})')
-
     def test_human_vs_llm_full_flow(self):
         provider = ScriptedProvider(['e7e5', 'd8h4'])
         arena = self.make_arena(provider)
@@ -344,6 +353,269 @@ class HumanPlayerTests(ArenaTestCase):
                 arena.stop()
 
 
+V12_PROMPT = (
+    'You are playing White. Choose the strongest legal chess move.\n'
+    'FEN: rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1\n'
+    'Moves played (SAN): None\n'
+    'Legal moves (UCI): ' + ', '.join(m.uci() for m in chess.Board().legal_moves) + '\n'
+    'Reply only with a JSON object such as {"move":"e2e4"}. '
+    'Use a legal UCI move, including a promotion suffix when required.'
+    '\nPrevious attempt failed: bad move')
+
+
+class PromptAndReplyTests(unittest.TestCase):
+    def test_prompt_unchanged_for_llm_vs_llm(self):
+        situation = {'opponent_human': False, 'draw_offered': False}
+        self.assertEqual(build_prompt(chess.Board(), [], 'bad move', situation), V12_PROMPT)
+
+    def test_prompt_mentions_offers_vs_human(self):
+        prompt = build_prompt(chess.Board(), [], '', {'opponent_human': True, 'draw_offered': False})
+        self.assertIn('"offer_draw": true', prompt)
+        self.assertNotIn('{"draw":"accept"}', prompt)
+        prompt = build_prompt(chess.Board(), [], '', {'opponent_human': True, 'draw_offered': True})
+        self.assertIn('{"draw":"accept"}', prompt)
+
+    def test_reply_draw_parsing(self):
+        board = chess.Board()
+        vs_human = {'opponent_human': True, 'draw_offered': False}
+        offered = {'opponent_human': True, 'draw_offered': True}
+        e4 = chess.Move.from_uci('e2e4')
+        self.assertEqual(response_reply({'content': '{"draw":"accept"}'}, board, offered), (None, True, False))
+        self.assertEqual(response_reply({'content': 'Fine. {"draw": "Accept"}'}, board, offered), (None, True, False))
+        self.assertEqual(response_reply({'content': '{"move":"e2e4"}'}, board, offered), (e4, False, False))
+        self.assertEqual(response_reply({'content': '{"move":"e2e4","offer_draw":true}'}, board, vs_human),
+                         (e4, False, True))
+        self.assertEqual(response_reply({'content': '{"move":"e2e4","offer_draw":true}'}, board,
+                                        {'opponent_human': False, 'draw_offered': False}), (e4, False, False))
+        self.assertEqual(response_reply({'content': '{"move":"e2e4","draw":"accept"}'}, board, vs_human),
+                         (e4, False, False))
+        with self.assertRaisesRegex(ValueError, 'no draw offer'):
+            response_reply({'content': '{"draw":"accept"}'}, board, vs_human)
+
+
+class TakebackAndDrawTests(ArenaTestCase):
+    def test_takeback_pops_two_on_human_turn(self):
+        provider = ScriptedProvider(['e7e5', 'd7d5'])
+        arena = self.make_arena(provider)
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        self.wait_human_turn(arena, 2)
+        self.assertTrue(arena.snapshot()['can_takeback'])
+        arena.takeback()
+        self.assertEqual(arena.moves, [])
+        self.assertEqual(arena.board.fen(), chess.STARTING_FEN)
+        self.assertEqual(arena.takebacks[0]['by'], 'White')
+        self.assertEqual([m['san'] for m in arena.takebacks[0]['undone']], ['e4', 'e5'])
+        self.wait_human_turn(arena, 0)
+        arena.human_move('d4')
+        self.wait_human_turn(arena, 2)
+        self.assertEqual([m['san'] for m in arena.moves], ['d4', 'd5'])
+
+    def test_takeback_while_llm_thinking_discards_reply(self):
+        provider = ScriptedProvider(['e7e5'], delay=0.6)
+        arena = self.make_arena(provider)
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        wait_for(lambda: arena.reason == 'Black is thinking')
+        self.assertTrue(arena.snapshot()['can_takeback'])
+        arena.takeback()
+        self.assertEqual(arena.board.fen(), chess.STARTING_FEN)
+        wait_for(lambda: any('takeback' in (a['error'] or '') for a in arena.attempts),
+                 message='discarded attempt was not logged')
+        self.wait_human_turn(arena, 0)
+        arena.human_move('d4')
+        self.wait_human_turn(arena, 2)
+        self.assertEqual([m['san'] for m in arena.moves], ['d4', 'e5'])
+        self.assertEqual(provider.calls, 1)
+
+    def test_takeback_nothing_to_undo(self):
+        arena = self.make_arena(ScriptedProvider(['e2e4']))
+        arena.start(HUMAN_BLACK)
+        self.wait_human_turn(arena, 1)
+        self.assertFalse(arena.snapshot()['can_takeback'])
+        with self.assertRaisesRegex(ValueError, 'Nothing to take back'):
+            arena.takeback()
+        self.assertEqual(len(arena.moves), 1)
+
+    def test_takeback_disabled(self):
+        arena = self.make_arena(ScriptedProvider(['e7e5']))
+        arena.start(dict(HUMAN_WHITE, takebacks=False))
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        self.wait_human_turn(arena, 2)
+        state = arena.snapshot()
+        self.assertFalse(state['takebacks_allowed'])
+        self.assertFalse(state['can_takeback'])
+        with self.assertRaisesRegex(ValueError, 'off'):
+            arena.takeback()
+
+    def test_takeback_llm_vs_llm_rejected(self):
+        arena = self.make_arena(ScriptedProvider(['e2e4'], delay=2))
+        arena.start({'white': 'test/w', 'black': 'test/b'})
+        with self.assertRaisesRegex(ValueError, 'human'):
+            arena.takeback()
+
+    def test_hot_seat_takeback_pops_one(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(HOT_SEAT)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        self.wait_human_turn(arena, 1)
+        arena.human_move('e5')
+        self.wait_human_turn(arena, 2)
+        arena.takeback()
+        self.assertEqual([m['san'] for m in arena.moves], ['e4'])
+        self.wait_human_turn(arena, 1)
+        self.assertEqual(arena.snapshot()['active'], 'Black')
+
+    def test_hot_seat_takeback_then_move_resets_clock(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(dict(HOT_SEAT, human_seconds=3))
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        self.wait_human_turn(arena, 1)
+        time.sleep(1.2)
+        arena.takeback()
+        arena.human_move('e4')  # same ply count as before the takeback
+        wait_for(lambda: (arena.snapshot()['remaining'] or 0) > 2.2, timeout=1,
+                 message='Black kept the stale deadline after takeback + re-move')
+
+    def test_human_offer_accepted_by_llm(self):
+        provider = ScriptedProvider([{'draw': 'accept'}])
+        arena = self.make_arena(provider)
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4', offer_draw=True)
+        self.wait_finished(arena)
+        self.assertEqual((arena.status, arena.result), ('finished', '1/2-1/2'))
+        self.assertIn('Draw by agreement', arena.reason)
+        self.assertEqual(provider.situations[0], {'opponent_human': True, 'draw_offered': True})
+        self.assertTrue(arena.moves[0]['offer_draw'])
+        pgn = self.saved_pgn(arena)
+        self.assertIn('[Result "1/2-1/2"]', pgn)
+        self.assertIn('Draw offered.', pgn)
+
+    def test_human_offer_declined_by_llm_move(self):
+        provider = ScriptedProvider(['e7e5'])
+        arena = self.make_arena(provider)
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4', offer_draw=True)
+        self.assertEqual(arena.snapshot()['draw_offer'], 'White')
+        self.wait_human_turn(arena, 2)
+        self.assertIsNone(arena.snapshot()['draw_offer'])
+        self.assertEqual(arena.status, 'running')
+        self.assertTrue(provider.situations[0]['draw_offered'])
+
+    def test_llm_offer_accepted_by_human(self):
+        arena = self.make_arena(ScriptedProvider([{'move': 'e7e5', 'offer_draw': True}]))
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        self.wait_human_turn(arena, 2)
+        state = arena.snapshot()
+        self.assertEqual(state['draw_offer'], 'Black')
+        self.assertTrue(state['can_answer_draw'])
+        self.assertTrue(arena.moves[1]['offer_draw'])
+        arena.answer_draw('accept')
+        self.wait_finished(arena)
+        self.assertEqual(arena.result, '1/2-1/2')
+        self.assertIn('Draw by agreement', arena.reason)
+
+    def test_llm_offer_voided_by_human_move(self):
+        arena = self.make_arena(ScriptedProvider([{'move': 'e7e5', 'offer_draw': True}, 'b8c6']))
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        self.wait_human_turn(arena, 2)
+        arena.human_move('Nf3')
+        self.assertIsNone(arena.snapshot()['draw_offer'])
+        self.wait_human_turn(arena, 4)
+        with self.assertRaisesRegex(ValueError, 'no draw offer'):
+            arena.answer_draw('accept')
+
+    def test_answer_draw_validation(self):
+        arena = self.make_arena(ScriptedProvider(['e7e5'], delay=0.5))
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        with self.assertRaisesRegex(ValueError, 'no draw offer'):
+            arena.answer_draw('accept')
+        arena.human_move('e4', offer_draw=True)
+        with self.assertRaisesRegex(ValueError, 'not your turn'):
+            arena.answer_draw('accept')
+        self.wait_human_turn(arena, 2)
+        with self.assertRaisesRegex(ValueError, 'Invalid draw action'):
+            arena.answer_draw('maybe')
+        self.assertEqual(arena.status, 'running')
+
+    def test_hot_seat_draw_offer_accept_and_decline(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(HOT_SEAT)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4', offer_draw=True)
+        self.wait_human_turn(arena, 1)
+        self.assertTrue(arena.snapshot()['can_answer_draw'])
+        arena.answer_draw('decline')
+        self.assertIsNone(arena.snapshot()['draw_offer'])
+        self.assertIn('declined', arena.reason)
+        arena.human_move('e5', offer_draw=True)
+        self.wait_human_turn(arena, 2)
+        arena.answer_draw('accept')
+        self.wait_finished(arena)
+        self.assertEqual((arena.result, arena.reason), ('1/2-1/2', 'Draw by agreement (White accepted)'))
+
+    def test_llm_accept_without_offer_is_invalid(self):
+        provider = ScriptedProvider([{'draw': 'accept'}, 'e7e5'])
+        arena = self.make_arena(provider)
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        self.wait_human_turn(arena, 2)
+        self.assertEqual(arena.status, 'running')
+        self.assertIn('no draw offer', arena.attempts[0]['error'])
+        self.assertIn('no draw offer', provider.feedback[1])
+
+    def test_llm_vs_llm_ignores_offer_flag(self):
+        provider = ScriptedProvider([{'move': 'f2f3', 'offer_draw': True}, 'e7e5', 'g2g4', 'd8h4'])
+        arena = self.make_arena(provider)
+        arena.start({'white': 'test/w', 'black': 'test/b'})
+        self.wait_finished(arena)
+        self.assertEqual(arena.result, '0-1')
+        self.assertFalse(arena.moves[0].get('offer_draw'))
+        self.assertEqual(provider.situations, [{'opponent_human': False, 'draw_offered': False}] * 4)
+
+    def test_records_takebacks_and_offers(self):
+        arena = self.make_arena(ScriptedProvider(['e7e5', 'e7e5']))
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        self.wait_human_turn(arena, 2)
+        arena.takeback()
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4', offer_draw=True)
+        self.wait_human_turn(arena, 2)
+        record = self.saved_record(arena)
+        self.assertEqual(len(record['takebacks']), 1)
+        self.assertTrue(record['config']['takebacks'])
+        self.assertTrue(record['moves'][0]['offer_draw'])
+        pgn = self.saved_pgn(arena)
+        self.assertIn('[Takebacks "1"]', pgn)
+        self.assertIn('Draw offered.', pgn)
+
+    def test_input_validation(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        with self.assertRaisesRegex(ValueError, 'takebacks'):
+            arena.start(dict(HOT_SEAT, takebacks='no'))
+        arena.start(HOT_SEAT)
+        self.wait_human_turn(arena, 0)
+        with self.assertRaisesRegex(ValueError, 'offer_draw'):
+            arena.human_move('e4', offer_draw='yes')
+        self.assertEqual(arena.moves, [])
+        self.assertTrue(arena.snapshot()['can_offer_draw'])
+
+
 class HttpTests(ArenaTestCase):
     def setUp(self):
         super().setUp()
@@ -394,6 +666,24 @@ class HttpTests(ArenaTestCase):
         self.assertEqual((state['status'], state['result'], state['reason']), ('finished', '0-1', 'White resigned'))
         status, data = self.call('POST', '/api/resign', {})
         self.assertEqual(status, 400)
+
+    def test_http_takeback_and_draw_endpoints(self):
+        self.call('POST', '/api/start', HOT_SEAT)
+        wait_for(lambda: self.arena.snapshot()['human_to_move'])
+        self.assertEqual(self.call('POST', '/api/move', {'move': 'e4', 'offer_draw': True})[0], 200)
+        state = json.loads(self.call('GET', '/api/state')[1])
+        self.assertEqual((state['draw_offer'], state['can_answer_draw']), ('White', True))
+        self.assertEqual(self.call('POST', '/api/takeback', {})[0], 200)
+        state = json.loads(self.call('GET', '/api/state')[1])
+        self.assertEqual((state['moves'], state['draw_offer']), ([], None))
+        status, data = self.call('POST', '/api/draw', {'action': 'accept'})
+        self.assertEqual(status, 400)
+        self.assertIn('no draw offer', json.loads(data)['error'])
+        self.call('POST', '/api/move', {'move': 'd4', 'offer_draw': True})
+        wait_for(lambda: self.arena.snapshot()['can_answer_draw'])
+        self.assertEqual(self.call('POST', '/api/draw', {'action': 'accept'})[0], 200)
+        state = json.loads(self.call('GET', '/api/state')[1])
+        self.assertEqual(state['result'], '1/2-1/2')
 
 
 if __name__ == '__main__':
