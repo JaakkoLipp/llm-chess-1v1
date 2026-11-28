@@ -57,8 +57,11 @@ class Cancelled(Exception):
     pass
 
 
-APP_VERSION = '1.1.1'
+APP_VERSION = '1.2.0'
 REASONING_EFFORTS = ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+PLAYER_TYPES = ('llm', 'human')
+HUMAN_LABEL = 'Human'
+SIDES = ('white', 'black')
 
 
 def provider_error_detail(raw):
@@ -197,6 +200,30 @@ def parse_move(content, board):
     return move
 
 
+def parse_human_move(text, board):
+    """Parse a person's move in SAN (Nf3, e8=Q, O-O) or UCI (g1f3, e7e8q)."""
+    if not isinstance(text, str) or not 0 < len(text.strip()) <= 16:
+        raise ValueError('Enter a move such as e4, Nf3 or e7e8q.')
+    text = text.strip()
+    if re.fullmatch(r'[a-h][1-8][a-h][1-8][qrbn]?', text):
+        move = chess.Move.from_uci(text)
+        if move in board.legal_moves:
+            return move
+        if not move.promotion and chess.Move(move.from_square, move.to_square, chess.QUEEN) in board.legal_moves:
+            raise ValueError(f'Choose a promotion piece, for example {text}q (q, r, b or n).')
+        raise ValueError(f'{text} is illegal in this position.')
+    if re.fullmatch(r'0-0(-0)?[+#]?', text):
+        text = text.replace('0', 'O')
+    try:
+        return board.parse_san(text)
+    except ValueError:
+        bare = text.rstrip('+#')
+        if any(m.promotion and board.san(m).split('=')[0] == bare for m in board.legal_moves):
+            raise ValueError(f'Choose a promotion piece, for example {bare}=Q.') from None
+        raise ValueError(f'{text} is not a legal move in this position. '
+                         'Use SAN (Nf3) or UCI (g1f3).') from None
+
+
 def response_move(response, board):
     content = response.get('content')
     truncated = response.get('finish_reason') in ('length', 'max_tokens')
@@ -220,6 +247,8 @@ class Arena:
         self.provider = provider
         self.demo = demo
         self.lock = threading.RLock()
+        # Wakes the worker while it waits for a human move, resignation or stop.
+        self.turn_changed = threading.Condition(self.lock)
         self.stop_event = threading.Event()
         self.worker = None
         self.board = chess.Board()
@@ -228,9 +257,11 @@ class Arena:
         self.moves = []
         self.attempts = []
         self.status = 'idle'
-        self.reason = 'Fresh board. Choose your two OpenRouter models to begin.'
+        self.reason = 'Fresh board. Choose a model or Human for each side to begin.'
         self.result = '*'
         self.deadline = None
+        self.turn_limit = None
+        self.turn_started = None
         self.storage_error = None
 
     def set_key(self, value):
@@ -250,7 +281,14 @@ class Arena:
             if self.worker and self.worker.is_alive():
                 raise ValueError('Wait for the current game to stop before starting another.')
             config = {}
-            for side in ('white', 'black'):
+            for side in SIDES:
+                player = values.get(side + '_player', 'llm')
+                if player not in PLAYER_TYPES:
+                    raise ValueError(f'Invalid {side} player type.')
+                config[side + '_player'] = player
+                if player == 'human':
+                    config[side] = HUMAN_LABEL
+                    continue
                 model = str(values.get(side, '')).strip()
                 if not model or len(model) > 200 or any(ord(c) < 32 for c in model):
                     raise ValueError(f'Enter a valid {side} model ID.')
@@ -260,6 +298,7 @@ class Arena:
                     raise ValueError(f'Invalid reasoning effort for {side}.')
                 config[side + '_reasoning'] = effort
             for key, default, low, high in [('turn_seconds', 120, 1, 600),
+                                          ('human_seconds', 0, 0, 3600),
                                           ('max_moves', 0, 0, 1000),
                                           ('max_tokens', 8192, 64, 32768)]:
                 try:
@@ -269,15 +308,18 @@ class Arena:
                 if not math.isfinite(value) or not low <= value <= high or not value.is_integer():
                     raise ValueError(f'{key} must be an integer from {low} to {high}.')
                 config[key] = int(value)
-            if not self.demo and self.provider is openrouter and not os.environ.get('OPENROUTER_API_KEY', '').strip():
-                raise ValueError('Add your OpenRouter API key above before starting a match.')
+            needs_key = any(config[side + '_player'] == 'llm' for side in SIDES)
+            if (needs_key and not self.demo and self.provider is openrouter
+                    and not os.environ.get('OPENROUTER_API_KEY', '').strip()):
+                raise ValueError('Add your OpenRouter API key above before starting a match with an LLM.')
             self.directory.mkdir(parents=True, exist_ok=True)
             self.board = chess.Board()
             self.config = config
             self.game_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(3)
             self.moves, self.attempts = [], []
             self.status, self.reason, self.result = 'running', 'Starting game', '*'
-            self.deadline, self.storage_error = None, None
+            self.deadline, self.turn_limit, self.storage_error = None, None, None
+            self.turn_started = time.monotonic()
             self.stop_event = threading.Event()
             self._save()
             if self.storage_error:
@@ -291,10 +333,92 @@ class Arena:
             self.stop_event.set()
             if self.status == 'running':
                 self._finish('stopped', '*', 'Stopped by user')
+            self.turn_changed.notify_all()
+
+    def _player(self, side):
+        """'llm' or 'human' for 'White'/'Black'/'white'/'black'."""
+        return self.config.get(side.lower() + '_player', 'llm')
+
+    def _human_to_move(self):
+        return self.status == 'running' and self._player('White' if self.board.turn else 'Black') == 'human'
+
+    def _resign_side(self):
+        """Who a Resign click resigns for: the only human, or the human to move in hot-seat."""
+        if self.status != 'running':
+            return None
+        humans = [side for side in ('White', 'Black') if self._player(side) == 'human']
+        if len(humans) == 2:
+            return 'White' if self.board.turn else 'Black'
+        return humans[0] if humans else None
+
+    def human_move(self, text):
+        """Apply a human player's move to the live game, or raise ValueError."""
+        with self.lock:
+            if self.status != 'running' or not (self.worker and self.worker.is_alive()):
+                raise ValueError('No game is running. Start a new game first.')
+            side = 'White' if self.board.turn else 'Black'
+            if self._player(side) != 'human':
+                raise ValueError(f'It is not your turn: {side} ({self.config[side.lower()]}) is to move.')
+            if self.board.outcome(claim_draw=True):
+                raise ValueError('The game has already ended.')
+            if self.config['max_moves'] and len(self.moves) >= self.config['max_moves'] * 2:
+                raise ValueError('Maximum game length reached.')
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                raise ValueError('Time is up for this move.')
+            move = parse_human_move(text, self.board)
+            san = self.board.san(move)
+            self.board.push(move)
+            now = time.monotonic()
+            self.moves.append({'ply': len(self.moves) + 1, 'side': side, 'player': 'human',
+                               'model': HUMAN_LABEL, 'san': san, 'uci': move.uci(),
+                               'seconds': round(now - self.turn_started, 3), 'fen': self.board.fen()})
+            self.turn_started = now
+            self.deadline, self.turn_limit = None, None
+            self.reason = f'{side} played {san}'
+            self._save()
+            self.turn_changed.notify_all()
+
+    def resign(self):
+        with self.lock:
+            if self.status != 'running':
+                raise ValueError('No game is running.')
+            side = self._resign_side()
+            if side is None:
+                raise ValueError('Only a human player can resign. Use Stop to end an LLM-vs-LLM game.')
+            # Cancel any in-flight LLM request; the worker exits on its next check.
+            self.stop_event.set()
+            self._finish('finished', '0-1' if side == 'White' else '1-0', side + ' resigned')
+            self.turn_changed.notify_all()
+
+    def _await_human(self, side):
+        """Wait, holding the lock between checks, until the side to move (a human) moves.
+
+        Returns True after a move; False when the game ended (stop, resign, time).
+        The caller must hold self.lock and must have checked the turn in the same
+        critical section, so a fast human move cannot slip in unobserved.
+        """
+        ply = len(self.moves)
+        limit = self.config['human_seconds']
+        self.deadline = time.monotonic() + limit if limit else None
+        self.turn_limit = limit or None
+        self.reason = f'{side} to move (human)'
+        while True:
+            if self.stop_event.is_set() or self.status != 'running':
+                return False
+            if len(self.moves) != ply:
+                return True
+            timeout = .5
+            if self.deadline is not None:
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    self._forfeit(side + ' lost on time')
+                    return False
+                timeout = min(timeout, remaining)
+            self.turn_changed.wait(timeout)
 
     def _finish(self, status, result, reason):
         self.status, self.result, self.reason = status, result, reason
-        self.deadline = None
+        self.deadline, self.turn_limit = None, None
         self._save()
 
     def _forfeit(self, reason):
@@ -360,6 +484,9 @@ class Arena:
     def _run(self):
         while not self.stop_event.is_set():
             with self.lock:
+                # Stop/resign may have finished the game while this thread waited for the lock.
+                if self.stop_event.is_set() or self.status != 'running':
+                    return
                 outcome = self.board.outcome(claim_draw=True)
                 if outcome:
                     self._finish('finished', outcome.result(), outcome.termination.name.replace('_', ' ').capitalize())
@@ -367,13 +494,18 @@ class Arena:
                 if self.config['max_moves'] and len(self.moves) >= self.config['max_moves'] * 2:
                     self._finish('interrupted', '*', 'Maximum game length reached')
                     return
+                side = 'White' if self.board.turn else 'Black'
+                if self._player(side) == 'human':
+                    # Same critical section as the turn check (see _await_human).
+                    if not self._await_human(side):
+                        return
+                    continue
                 board = self.board.copy()
                 history = [m['san'] for m in self.moves]
-                side = 'White' if board.turn else 'Black'
                 model = self.config[side.lower()]
                 started = time.monotonic()
                 deadline = started + self.config['turn_seconds']
-                self.deadline = deadline
+                self.deadline, self.turn_limit = deadline, self.config['turn_seconds']
                 self.reason = side + ' is thinking'
             feedback = ''
             for attempt in range(1, 4):
@@ -410,10 +542,12 @@ class Arena:
                     if move is not None:
                         san = self.board.san(move)
                         self.board.push(move)
-                        self.moves.append({'ply': len(self.moves) + 1, 'side': side, 'model': model,
-                                           'san': san, 'uci': move.uci(), 'seconds': round(elapsed, 3),
-                                           'fen': self.board.fen(), 'usage': response.get('usage', {})})
-                        self.deadline = None
+                        self.moves.append({'ply': len(self.moves) + 1, 'side': side, 'player': 'llm',
+                                           'model': model, 'san': san, 'uci': move.uci(),
+                                           'seconds': round(elapsed, 3), 'fen': self.board.fen(),
+                                           'usage': response.get('usage', {})})
+                        self.turn_started = time.monotonic()
+                        self.deadline, self.turn_limit = None, None
                         self._save()
                         break
                     # Only transport/provider errors are API failures; malformed moves are forfeits.
@@ -438,9 +572,19 @@ class Arena:
                              'White': self.config.get('white', '?'), 'Black': self.config.get('black', '?'),
                              'Result': self.result})
         if self.config:
-            game.headers['TimeControl'] = '1/' + str(self.config['turn_seconds'])
-            game.headers['WhiteReasoningEffort'] = self.config.get('white_reasoning', 'default')
-            game.headers['BlackReasoningEffort'] = self.config.get('black_reasoning', 'default')
+            players = {side: self._player(side) for side in SIDES}
+            human_limit = self.config['human_seconds']
+            human_control = '1/' + str(human_limit) if human_limit else '-'
+            if 'llm' in players.values():
+                game.headers['TimeControl'] = '1/' + str(self.config['turn_seconds'])
+            else:
+                game.headers['TimeControl'] = human_control
+            for side, player in players.items():
+                game.headers[side.capitalize() + 'Player'] = player
+                if player == 'llm':
+                    game.headers[side.capitalize() + 'ReasoningEffort'] = self.config.get(side + '_reasoning', 'default')
+            if 'human' in players.values():
+                game.headers['HumanTimeControl'] = human_control
         node = game
         for record in self.moves:
             node = node.add_variation(chess.Move.from_uci(record['uci']))
@@ -470,12 +614,23 @@ class Arena:
         with self.lock:
             state = copy.deepcopy(self.record())
             last = self.board.peek() if self.board.move_stack else None
+            players = {side: self._player(side) for side in SIDES}
+            # Draw from Black's side only when Black is the sole human player.
+            orientation = 'black' if players == {'white': 'llm', 'black': 'human'} else 'white'
+            human_to_move = self._human_to_move()
             state.update({'remaining': max(0, self.deadline - time.monotonic()) if self.deadline else None,
+                          'turn_limit': self.turn_limit,
                           'active': 'White' if self.board.turn else 'Black',
+                          'player_types': players,
+                          'orientation': orientation,
+                          'human_to_move': human_to_move,
+                          'legal_moves': [m.uci() for m in self.board.legal_moves] if human_to_move else [],
+                          'resign_side': self._resign_side(),
                           'can_start': not (self.worker and self.worker.is_alive()),
                           'key_ready': self.demo or bool(os.environ.get('OPENROUTER_API_KEY', '').strip()),
                           'storage_error': self.storage_error,
                           'svg': chess.svg.board(self.board, lastmove=last,
+                              orientation=chess.BLACK if orientation == 'black' else chess.WHITE,
                               check=self.board.king(self.board.turn) if self.board.is_check() else None,
                               size=560, colors={'square light': '#e9e5d9', 'square dark': '#769085',
                                                 'square light lastmove': '#d9cf7f', 'square dark lastmove': '#b7b463'})})

@@ -4,6 +4,7 @@ Run:  python -m unittest -v test_llm_chess
 """
 
 import json
+import re
 import os
 import tempfile
 import threading
@@ -128,6 +129,210 @@ class LlmVsLlmTests(ArenaTestCase):
         arena = self.make_arena(llm_chess.openrouter)
         with self.assertRaisesRegex(ValueError, 'API key'):
             arena.start({'white': 'test/w', 'black': 'test/b'})
+
+
+HUMAN_WHITE = {'white_player': 'human', 'black_player': 'llm', 'black': 'test/b'}
+HUMAN_BLACK = {'white_player': 'llm', 'white': 'test/w', 'black_player': 'human'}
+HOT_SEAT = {'white_player': 'human', 'black_player': 'human'}
+
+
+class HumanPlayerTests(ArenaTestCase):
+    def wait_human_turn(self, arena, ply):
+        wait_for(lambda: len(arena.moves) == ply and arena.snapshot()['human_to_move'],
+                 message=f'human turn at ply {ply} never arrived ({arena.reason})')
+
+    def test_human_vs_llm_full_flow(self):
+        provider = ScriptedProvider(['e7e5', 'd8h4'])
+        arena = self.make_arena(provider)
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('f2f3')
+        self.wait_human_turn(arena, 2)
+        arena.human_move('g4')
+        self.wait_finished(arena)
+        self.assertEqual((arena.status, arena.result), ('finished', '0-1'))
+        self.assertIn('Checkmate', arena.reason)
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual([m['player'] for m in arena.moves], ['human', 'llm', 'human', 'llm'])
+
+    def test_human_accepts_san_and_uci(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(HOT_SEAT)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('Nf3')
+        self.wait_human_turn(arena, 1)
+        arena.human_move(' g8f6 ')
+        self.wait_human_turn(arena, 2)
+        arena.human_move('e2-e4')
+        self.assertEqual([m['san'] for m in arena.moves], ['Nf3', 'Nf6', 'e4'])
+
+    def test_human_move_validation_messages(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(HOT_SEAT)
+        self.wait_human_turn(arena, 0)
+        for bad, pattern in [('e2e5', 'illegal'), ('Qxh7', 'not a legal move'),
+                             ('', 'Enter a move'), (None, 'Enter a move'), ('x' * 50, 'Enter a move')]:
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    arena.human_move(bad)
+        self.assertEqual(arena.moves, [])
+        self.assertEqual(arena.board.fen(), chess.STARTING_FEN)
+
+    def test_move_rejected_on_llm_turn(self):
+        arena = self.make_arena(ScriptedProvider(['e2e4'], delay=0.5))
+        arena.start(HUMAN_BLACK)
+        with self.assertRaisesRegex(ValueError, 'not your turn'):
+            arena.human_move('e2e4')
+        self.wait_human_turn(arena, 1)
+        arena.human_move('e7e5')
+        with self.assertRaisesRegex(ValueError, 'not your turn'):
+            arena.human_move('d7d5')
+        self.assertEqual(len(arena.moves), 2)
+
+    def test_move_rejected_when_idle(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        with self.assertRaisesRegex(ValueError, 'No game is running'):
+            arena.human_move('e2e4')
+
+    def test_promotion_requires_piece(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(HOT_SEAT)
+        self.wait_human_turn(arena, 0)
+        with arena.lock:
+            arena.board = chess.Board('8/4P3/8/8/8/k7/8/K7 w - - 0 1')
+        for bad in ('e7e8', 'e8'):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'promot'):
+                    arena.human_move(bad)
+        arena.human_move('e8=N')
+        self.assertEqual(arena.moves[-1]['uci'], 'e7e8n')
+
+    def test_resign_single_human_on_llm_turn(self):
+        arena = self.make_arena(ScriptedProvider(['e2e4'], delay=2))
+        arena.start(HUMAN_BLACK)
+        self.assertEqual(arena.snapshot()['resign_side'], 'Black')
+        arena.resign()
+        self.wait_finished(arena)
+        self.assertEqual((arena.status, arena.result, arena.reason), ('finished', '1-0', 'Black resigned'))
+        self.assertEqual(self.saved_record(arena)['result'], '1-0')
+
+    def test_resign_hot_seat_side_to_move(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(HOT_SEAT)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        self.wait_human_turn(arena, 1)
+        self.assertEqual(arena.snapshot()['resign_side'], 'Black')
+        arena.resign()
+        self.wait_finished(arena)
+        self.assertEqual((arena.result, arena.reason), ('1-0', 'Black resigned'))
+
+    def test_resign_without_human_rejected(self):
+        arena = self.make_arena(ScriptedProvider(['e2e4'], delay=2))
+        arena.start({'white': 'test/w', 'black': 'test/b'})
+        self.assertIsNone(arena.snapshot()['resign_side'])
+        with self.assertRaisesRegex(ValueError, 'human'):
+            arena.resign()
+        self.assertEqual(arena.status, 'running')
+
+    def test_human_timeout_forfeits(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(dict(HUMAN_WHITE, human_seconds=1))
+        self.wait_human_turn(arena, 0)
+        # The worker arms the human clock just after the turn passes to the human.
+        wait_for(lambda: arena.snapshot()['turn_limit'] == 1, message='human clock never armed')
+        self.assertGreater(arena.snapshot()['remaining'], 0)
+        self.wait_finished(arena, timeout=3)
+        self.assertEqual((arena.result, arena.reason), ('0-1', 'White lost on time'))
+
+    def test_untimed_human_has_no_deadline(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        state = arena.snapshot()
+        self.assertIsNone(state['remaining'])
+        self.assertIsNone(state['turn_limit'])
+
+    def test_move_after_game_over_rejected(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(dict(HUMAN_WHITE, human_seconds=1))
+        self.wait_finished(arena, timeout=3)
+        with self.assertRaisesRegex(ValueError, 'No game is running'):
+            arena.human_move('e2e4')
+        self.assertEqual(arena.moves, [])
+
+    def test_stop_during_human_wait(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        arena.stop()
+        arena.worker.join(1)
+        self.assertFalse(arena.worker.is_alive())
+        self.assertEqual((arena.status, arena.result), ('stopped', '*'))
+        self.assertEqual(self.saved_record(arena)['status'], 'stopped')
+
+    def test_no_key_needed_for_two_humans(self):
+        arena = self.make_arena(llm_chess.openrouter)
+        arena.start(HOT_SEAT)
+        self.assertEqual(arena.config['white'], 'Human')
+        self.assertEqual(arena.config['black'], 'Human')
+
+    def test_key_needed_when_llm_side(self):
+        arena = self.make_arena(llm_chess.openrouter)
+        with self.assertRaisesRegex(ValueError, 'API key'):
+            arena.start(HUMAN_WHITE)
+
+    def test_start_validates_player_and_human_seconds(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        with self.assertRaisesRegex(ValueError, 'player'):
+            arena.start(dict(HOT_SEAT, white_player='robot'))
+        for bad in (-1, 3601, 1.5, 'abc'):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'human_seconds'):
+                    arena.start(dict(HOT_SEAT, human_seconds=bad))
+        self.assertIsNone(arena.worker)
+
+    def test_records_mark_human_player(self):
+        arena = self.make_arena(ScriptedProvider(['e7e5']))
+        arena.start(dict(HUMAN_WHITE, black_reasoning='low', human_seconds=30))
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        self.wait_human_turn(arena, 2)
+        record = self.saved_record(arena)
+        self.assertEqual(record['config']['white_player'], 'human')
+        self.assertEqual(record['moves'][0]['player'], 'human')
+        self.assertEqual(record['moves'][0]['model'], 'Human')
+        self.assertEqual(record['moves'][1]['player'], 'llm')
+        pgn = self.saved_pgn(arena)
+        for header in ('[White "Human"]', '[Black "test/b"]', '[WhitePlayer "human"]',
+                       '[BlackPlayer "llm"]', '[BlackReasoningEffort "low"]', '[HumanTimeControl "1/30"]'):
+            self.assertIn(header, pgn)
+        self.assertNotIn('WhiteReasoningEffort', pgn)
+
+    def test_snapshot_orientation_and_legal_moves(self):
+        arena = self.make_arena(ScriptedProvider(['e2e4'], delay=0.3))
+        arena.start(HUMAN_BLACK)
+        state = arena.snapshot()
+        self.assertEqual(state['orientation'], 'black')
+        self.assertFalse(state['human_to_move'])
+        self.assertEqual(state['legal_moves'], [])
+        self.wait_human_turn(arena, 1)
+        state = arena.snapshot()
+        self.assertEqual(len(state['legal_moves']), 20)
+        self.assertIn('e7e5', state['legal_moves'])
+        self.assertEqual(state['player_types'], {'white': 'llm', 'black': 'human'})
+
+    def test_svg_has_clickable_square_classes(self):
+        # The browser maps clicks via the last class token of each square rect.
+        for players, orientation in [(HUMAN_WHITE, 'white'), (HUMAN_BLACK, 'black'), (HOT_SEAT, 'white')]:
+            with self.subTest(orientation=orientation):
+                arena = self.make_arena(ScriptedProvider([], delay=2))
+                arena.start(players)
+                state = arena.snapshot()
+                self.assertEqual(state['orientation'], orientation)
+                names = re.findall(r'<rect[^>]*class="square [^"]*?([a-h][1-8])"', state['svg'])
+                self.assertEqual(sorted(names), sorted(chess.SQUARE_NAMES))
+                arena.stop()
 
 
 if __name__ == '__main__':
