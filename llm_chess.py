@@ -99,6 +99,8 @@ THINKING_TAIL = 12_000    # characters of live reasoning sent with each poll
 ENGINE_CANDIDATES = ('/usr/games/stockfish', '/opt/homebrew/bin/stockfish', '/usr/local/bin/stockfish')
 # Model IDs with these prefixes run through the user's logged-in CLI (their subscription), not OpenRouter.
 CLI_PREFIXES = {'claude-cli/': 'claude', 'codex-cli/': 'codex'}
+LOCAL_PREFIX = 'local/'  # OpenAI-compatible local server (Ollama, LM Studio, llama.cpp)
+DEFAULT_LOCAL_URL = 'http://localhost:11434/v1'
 CLI_NAMES = {'claude': 'Claude Code CLI (claude -p)', 'codex': 'Codex CLI (codex exec)'}
 CLI_MODELS = {'claude': ('default', 'sonnet', 'opus', 'haiku'), 'codex': ('default', 'gpt-5-codex', 'gpt-5')}
 CLI_SYSTEM_PROMPT = ('You are playing a game of chess through a program. Answer exactly as the user message asks: '
@@ -267,12 +269,13 @@ def clip_reasoning(text):
     return text if len(text) <= REASONING_LIMIT else '… ' + text[-REASONING_LIMIT:]
 
 
-def openrouter_result(status, raw, retry_after, model):
-    """Map an OpenRouter HTTP response to a provider result, or raise ApiError."""
+def openrouter_result(status, raw, retry_after, model, label='OpenRouter'):
+    """Map an OpenRouter (or OpenAI-compatible) HTTP response to a provider result, or raise ApiError."""
     if status != 200:
         detail = provider_error_detail(raw)
         retryable = status in (408, 429) or status >= 500
-        message = OPENROUTER_FINAL.get(status, f'OpenRouter HTTP {status}')
+        final = OPENROUTER_FINAL if label == 'OpenRouter' else {}
+        message = final.get(status, f'{label} HTTP {status}')
         joiner = ' Details: ' if message.endswith('.') else ': '
         raise ApiError(message + (joiner + detail if detail else ''), retryable,
                        retry_after if retryable else None)
@@ -340,46 +343,110 @@ def read_stream(response, control, model):
             if piece:
                 reasoning.append(piece)
             finish = choice.get('finish_reason') or finish
-        if reasoning and time.monotonic() - last_report >= .2:
+        live = ''.join(reasoning) or think_text(''.join(content))[0]
+        if live and time.monotonic() - last_report >= .2:
             last_report = time.monotonic()
-            control.progress(''.join(reasoning), ''.join(content))
-    if reasoning:
-        control.progress(''.join(reasoning), ''.join(content))
+            control.progress(live, ''.join(content))
+    live = ''.join(reasoning) or think_text(''.join(content))[0]
+    if live:
+        control.progress(live, ''.join(content))
     return {'content': ''.join(content), 'reasoning': clip_reasoning(''.join(reasoning)), 'usage': usage,
             'finish_reason': finish, 'model': served, 'id': gen_id}
 
 
-def openrouter(config, board, history, feedback, remaining, control, situation):
+def think_text(content):
+    """(reasoning, answer) split of content that starts with a <think>…</think> block (local models)."""
+    stripped = content.lstrip()
+    if not stripped.startswith('<think>'):
+        return '', content
+    inner, closed, rest = stripped[len('<think>'):].partition('</think>')
+    return inner.strip(), rest.strip() if closed else ''
+
+
+def move_schema(board, situation):
+    """Strict JSON schema whose `move` can only be a legal UCI move (OpenRouter structured outputs)."""
+    properties = {'move': {'type': 'string', 'enum': sorted(m.uci() for m in board.legal_moves)}}
+    if situation.get('opponent_human'):
+        properties['offer_draw'] = {'type': 'boolean'}
+    if situation.get('draw_offered'):
+        properties['draw'] = {'type': 'string', 'enum': ['accept', 'decline']}
+    return {'type': 'object', 'properties': properties, 'required': list(properties), 'additionalProperties': False}
+
+
+def chat_completion(config, board, history, feedback, remaining, control, situation,
+                    connect, path, headers, model, label, extra=None):
+    """One move over an OpenAI-style /chat/completions endpoint (OpenRouter or a local server)."""
     prompt = build_prompt(board, history, feedback, situation, config.get('prompt_style', 'classic'))
-    payload = {
-        'model': config['white'] if board.turn else config['black'],
-        'messages': [{'role': 'user', 'content': prompt}],
-        'max_tokens': config['max_tokens'],
-        'stream': bool(config.get('stream_reasoning')),
-    }
-    effort = config.get('white_reasoning' if board.turn else 'black_reasoning', 'default')
-    if effort != 'default':
-        payload['reasoning'] = {'effort': effort}
-    connection = openrouter_connection(max(.05, remaining))
+    payload = {'model': model, 'messages': [{'role': 'user', 'content': prompt}],
+               'max_tokens': config['max_tokens'], 'stream': bool(config.get('stream_reasoning'))}
+    payload.update(extra or {})
+    connection = connect(max(.05, remaining))
     control.attach(connection)
     try:
-        connection.request('POST', '/api/v1/chat/completions', json.dumps(payload), {
-            'Authorization': 'Bearer ' + os.environ['OPENROUTER_API_KEY'],
-            'Content-Type': 'application/json',
-            'X-Title': 'Local LLM Chess',
-        })
+        connection.request('POST', path, json.dumps(payload), dict(headers, **{'Content-Type': 'application/json'}))
         response = connection.getresponse()
         if payload['stream'] and response.status == 200:
-            return read_stream(response, control, payload['model'])
-        raw = response.read(2_000_001)
-        if len(raw) > 2_000_000:
-            raise ApiError('Provider response exceeded 2 MB.')
-        return openrouter_result(response.status, raw, parse_retry_after(response.getheader('Retry-After')),
-                                 payload['model'])
+            result = read_stream(response, control, model)
+        else:
+            raw = response.read(2_000_001)
+            if len(raw) > 2_000_000:
+                raise ApiError('Provider response exceeded 2 MB.')
+            result = openrouter_result(response.status, raw, parse_retry_after(response.getheader('Retry-After')),
+                                       model, label)
+    except ConnectionRefusedError as exc:
+        raise ApiError(f'{label}: nothing is listening at that address. Is the server running?', True) from exc
     except (OSError, http.client.HTTPException, ValueError) as exc:
-        raise ApiError(f'Transport/response error: {type(exc).__name__}', True) from exc
+        raise ApiError(f'{label}: transport/response error ({type(exc).__name__})', True) from exc
     finally:
         connection.close()
+    thought, answer = think_text(result['content'])
+    if thought and not result.get('reasoning'):
+        result['content'], result['reasoning'] = answer, clip_reasoning(thought)
+    return result
+
+
+def openrouter(config, board, history, feedback, remaining, control, situation):
+    side = 'white' if board.turn else 'black'
+    extra = {}
+    effort = config.get(side + '_reasoning', 'default')
+    if effort != 'default':
+        extra['reasoning'] = {'effort': effort}
+    if config.get(side + '_structured'):
+        extra['response_format'] = {'type': 'json_schema', 'json_schema': {
+            'name': 'chess_move', 'strict': True, 'schema': move_schema(board, situation)}}
+        extra['provider'] = {'require_parameters': True}  # only route to endpoints that honour the schema
+    return chat_completion(config, board, history, feedback, remaining, control, situation,
+                           openrouter_connection, '/api/v1/chat/completions',
+                           {'Authorization': 'Bearer ' + os.environ['OPENROUTER_API_KEY'], 'X-Title': 'Local LLM Chess'},
+                           config[side], 'OpenRouter', extra)
+
+
+def local_endpoint(url):
+    """(connect, chat path, models path) for an OpenAI-compatible base URL such as http://localhost:11434/v1."""
+    parsed = urlparse(url or '')
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        raise ValueError('The local model URL must look like http://localhost:11434/v1.')
+    kind = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
+    base = parsed.path.rstrip('/')
+    return (lambda timeout: kind(parsed.hostname, parsed.port, timeout=timeout)), base + '/chat/completions', base + '/models'
+
+
+def local_model(url, api_key, config, board, history, feedback, remaining, control, situation):
+    side = 'white' if board.turn else 'black'
+    connect, chat_path, _ = local_endpoint(url)
+    effort = config.get(side + '_reasoning', 'default')
+    extra = {'reasoning_effort': effort} if effort not in ('default', 'none') else {}
+    headers = {'Authorization': 'Bearer ' + api_key} if api_key else {}
+    return chat_completion(config, board, history, feedback, remaining, control, situation, connect, chat_path,
+                           headers, config[side][len(LOCAL_PREFIX):], 'Local model server', extra)
+
+
+def backend_of(model):
+    """'claude-cli' / 'codex-cli' / 'local' / 'openrouter' for an LLM model ID."""
+    kind = cli_kind(model)
+    if kind:
+        return kind + '-cli'
+    return 'local' if isinstance(model, str) and model.startswith(LOCAL_PREFIX) else 'openrouter'
 
 
 def cli_kind(model):
@@ -559,14 +626,44 @@ def codex_cli(path, config, board, history, feedback, remaining, control, situat
 class CliRouter:
     """The real provider: claude-cli/* and codex-cli/* go to local CLIs, everything else to OpenRouter."""
 
-    def __init__(self, paths):
+    def __init__(self, paths, local_url=None, local_key=None):
         self.paths = dict(paths)
+        self.local_url, self.local_key = local_url, local_key
+        self.local_cache = (0.0, [])
 
     def available(self, kind):
         return bool(self.paths.get(kind))
 
-    def models(self):
+    def local_models(self):
+        """local/<id> entries from the local server's /models (cached 60 s; empty when unreachable)."""
+        if not self.local_url:
+            return []
+        stamp, cached = self.local_cache
+        if time.monotonic() - stamp < 60:
+            return cached
         listed = []
+        try:
+            connect, _, models_path = local_endpoint(self.local_url)
+            connection = connect(2)
+            try:
+                connection.request('GET', models_path, headers={'Authorization': 'Bearer ' + self.local_key}
+                                   if self.local_key else {})
+                response = connection.getresponse()
+                data = json.loads(response.read(2_000_000)) if response.status == 200 else {}
+            finally:
+                connection.close()
+            for item in data.get('data') or []:
+                if isinstance(item, dict) and isinstance(item.get('id'), str) and item['id']:
+                    listed.append({'id': LOCAL_PREFIX + item['id'], 'name': 'Local model · ' + item['id'],
+                                   'prompt_per_m': None, 'completion_per_m': None, 'context': None,
+                                   'reasoning': True, 'efforts': None, 'local': True})
+        except (OSError, ValueError, http.client.HTTPException):
+            listed = []
+        self.local_cache = (time.monotonic(), listed)
+        return listed
+
+    def models(self):
+        listed = self.local_models()
         for kind, names in CLI_MODELS.items():
             if self.available(kind):
                 for name in names:
@@ -583,6 +680,9 @@ class CliRouter:
             return claude_cli(self.paths['claude'], config, board, history, feedback, remaining, control, situation)
         if kind == 'codex':
             return codex_cli(self.paths['codex'], config, board, history, feedback, remaining, control, situation)
+        if backend_of(config['white'] if board.turn else config['black']) == 'local':
+            return local_model(self.local_url, self.local_key, config, board, history, feedback, remaining, control,
+                               situation)
         return openrouter(config, board, history, feedback, remaining, control, situation)
 
 
@@ -731,7 +831,8 @@ def parse_catalog(data):
             'prompt_per_m': per_million(pricing.get('prompt')),
             'completion_per_m': per_million(pricing.get('completion')),
             'context': context if isinstance(context, int) else None,
-            'reasoning': bool(efforts) or 'reasoning' in params, 'efforts': efforts or None}
+            'reasoning': bool(efforts) or 'reasoning' in params, 'efforts': efforts or None,
+            'structured': 'structured_outputs' in params}
     return models
 
 
@@ -768,6 +869,12 @@ class ModelCatalog:
 
     def _listing(self):
         return [self.models[key] for key in sorted(self.models)] if self.models else None
+
+    def supports_structured(self, model_id):
+        with self.lock:
+            models = self.models or {}
+        entry = models.get(model_id) or models.get(model_id.split(':')[0])
+        return bool(entry and entry.get('structured'))
 
     def check(self, model_id, side):
         """Raise UnknownModel if a loaded catalog lacks this ID (or its base before ':')."""
@@ -836,7 +943,8 @@ def summarize(record):
         name = str(config.get(key) or side)[:200]
         effort = config.get(key + '_reasoning', 'default')
         stats = {'player': player, 'name': name, 'moves': 0, 'move_seconds': 0.0, 'cost': 0.0, 'tokens': 0,
-                 'key': HUMAN_LABEL if player == 'human' else name + (f' ({effort})' if effort not in (None, 'default') else '')}
+                 'key': HUMAN_LABEL if player == 'human' else name + (f' ({effort})' if effort not in (None, 'default') else '')
+                 + (' · legal-only' if config.get(key + '_structured') else '')}
         stats.update(dict.fromkeys(ATTEMPT_KINDS, 0))
         for attempt in record['attempts']:
             if isinstance(attempt, dict) and attempt.get('side') == side:
@@ -1305,6 +1413,10 @@ class Arena:
             if not math.isfinite(value) or not low <= value <= high or not value.is_integer():
                 raise ValueError(f'{key} must be an integer from {low} to {high}.')
             config[key] = int(value)
+        constrain = values.get('constrain_moves', False)
+        if not isinstance(constrain, bool):
+            raise ValueError('Invalid constrain_moves setting; use true or false.')
+        config['constrain_moves'] = constrain
         stream = values.get('stream_reasoning', False)
         if not isinstance(stream, bool):
             raise ValueError('Invalid stream_reasoning setting; use true or false.')
@@ -1324,6 +1436,14 @@ class Arena:
         config['prompt_style'] = style
         board, config['start_fen'] = self._start_board(values.get('start_fen'))
         llm_models = [config[side] for side in SIDES if config[side + '_player'] == 'llm']
+        for side in SIDES:  # legal-only replies only where OpenRouter says the model supports them
+            config[side + '_structured'] = bool(constrain and config[side + '_player'] == 'llm'
+                                                and backend_of(config[side]) == 'openrouter'
+                                                and self.catalog.supports_structured(config[side]))
+        if isinstance(self.provider, CliRouter) and not self.demo:
+            for model in llm_models:
+                if backend_of(model) == 'local' and not self.provider.local_url:
+                    raise ValueError(f'{model} needs a local model server; start the app with --local-url.')
         if isinstance(self.provider, CliRouter) and not self.demo:
             for model in llm_models:
                 kind = cli_kind(model)
@@ -1331,9 +1451,9 @@ class Arena:
                     raise ValueError(f'{model} needs the {CLI_NAMES[kind]} installed and logged in on this computer.')
         if not self.demo and values.get('skip_model_check') is not True:
             for side in SIDES:
-                if config[side + '_player'] == 'llm' and not cli_kind(config[side]):
+                if config[side + '_player'] == 'llm' and backend_of(config[side]) == 'openrouter':
                     self.catalog.check(config[side], side)
-        needs_key = any(not cli_kind(model) for model in llm_models)
+        needs_key = any(backend_of(model) == 'openrouter' for model in llm_models)
         if (needs_key and not self.demo and (self.provider is openrouter or isinstance(self.provider, CliRouter))
                 and not os.environ.get('OPENROUTER_API_KEY', '').strip()):
             raise ValueError('LLM players need an OpenRouter API key. Add it in the New game tab.')
@@ -2004,16 +2124,17 @@ class TournamentManager:
             if per_match not in (1, 2):
                 raise ValueError('games_per_match must be 1 or 2.')
             settings = {k: values[k] for k in ('turn_seconds', 'max_tokens', 'max_moves', 'prompt_style',
-                                               'stream_reasoning') if k in values}
+                                               'stream_reasoning', 'constrain_moves') if k in values}
             settings.setdefault('max_moves', 150)
             config = None
             for entry in participants:  # same checks as a game: API key, CLI availability, settings
                 config, _ = self.arena._parse_config(dict(settings, white=entry['model'], black_player='human',
                                                           skip_model_check=True))
-            settings = {k: config[k] for k in ('turn_seconds', 'max_tokens', 'max_moves', 'prompt_style', 'stream_reasoning')}
+            settings = {k: config[k] for k in ('turn_seconds', 'max_tokens', 'max_moves', 'prompt_style', 'stream_reasoning',
+                                               'constrain_moves')}
             if not self.arena.demo and values.get('skip_model_check') is not True:
                 for entry in participants:
-                    if not cli_kind(entry['model']):
+                    if backend_of(entry['model']) == 'openrouter':
                         self.arena.catalog.check(entry['model'], f"participant {entry['seed']}")
             size = 1 << (len(participants) - 1).bit_length()
             positions = [seed if seed <= len(participants) else None for seed in bracket_positions(size)]
@@ -2683,14 +2804,22 @@ def main():
     parser.add_argument('--no-engine', action='store_true', help='Do not start Stockfish')
     parser.add_argument('--claude-cli', metavar='PATH', help='Claude Code CLI for claude-cli/* models (default: auto-detect)')
     parser.add_argument('--codex-cli', metavar='PATH', help='Codex CLI for codex-cli/* models (default: auto-detect)')
+    parser.add_argument('--local-url', metavar='URL', default=os.environ.get('LOCAL_LLM_URL', DEFAULT_LOCAL_URL),
+                        help='OpenAI-compatible server for local/* models (default: Ollama at %(default)s)')
     args = parser.parse_args()
     engine_path = None if args.no_engine else find_stockfish(args.stockfish)
     evaluator = EvalService(engine_path) if engine_path else None
     clis = {'claude': find_cli('claude', args.claude_cli), 'codex': find_cli('codex', args.codex_cli)}
-    arena = Arena(args.data_dir, demo_provider if args.demo else CliRouter(clis), args.demo, evaluator=evaluator)
+    try:
+        local_endpoint(args.local_url)
+    except ValueError as exc:
+        parser.error(str(exc))
+    router = CliRouter(clis, args.local_url, os.environ.get('LOCAL_LLM_API_KEY'))
+    arena = Arena(args.data_dir, demo_provider if args.demo else router, args.demo, evaluator=evaluator)
     server = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(arena, secrets.token_urlsafe(32)))
     url = f'http://127.0.0.1:{server.server_port}'
     print(f'LLM Chess v{APP_VERSION}: {url}\nSource: {Path(__file__).resolve()}\nMode: {"DEMO (random legal moves)" if args.demo else "OpenRouter"}\nLogs: {args.data_dir.resolve()}\nPress Ctrl+C to stop.')
+    print(f'Local models: local/<name> via {args.local_url}')
     print('Subscription CLIs: ' + (', '.join(f'{kind} ({path})' for kind, path in clis.items() if path) or 'none found'))
     print('Engine: ' + (engine_path if engine_path else 'off (--no-engine)' if args.no_engine else
                         'Stockfish not found; install it or pass --stockfish PATH for the evaluation bar'))

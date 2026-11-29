@@ -1715,6 +1715,128 @@ class ReviewTests(ArenaTestCase):
             bare.review(arena.game_id)
 
 
+class FakeChatServer:
+    """OpenAI-compatible stand-in (local model server): records requests, serves /models and one reply."""
+
+    def __init__(self, test, reply=None, models=('llama3.2',), stream_chunks=None):
+        self.requests, outer = [], self
+
+        class Handler(llm_chess.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def respond(self, body, kind='application/json'):
+                data = body.encode()
+                self.send_response(200)
+                self.send_header('Content-Type', kind)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self.respond(json.dumps({'object': 'list', 'data': [{'id': m, 'object': 'model'} for m in models]}))
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                outer.requests.append({'path': self.path, 'auth': self.headers.get('Authorization'), 'body': body})
+                if body.get('stream') and stream_chunks:
+                    self.respond(''.join(stream_chunks), 'text/event-stream')
+                else:
+                    self.respond(json.dumps({'choices': [{'message': {'content': reply}, 'finish_reason': 'stop'}],
+                                             'usage': {'prompt_tokens': 50, 'completion_tokens': 9}}))
+
+        self.server = llm_chess.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': .05}, daemon=True).start()
+        test.addCleanup(self.server.server_close)
+        test.addCleanup(self.server.shutdown)
+        self.url = f'http://127.0.0.1:{self.server.server_port}/v1'
+
+
+class StructuredAndLocalTests(ArenaTestCase):
+    def structured_catalog(self):
+        data = {'data': [dict(CATALOG['data'][0], supported_parameters=['max_tokens', 'structured_outputs']),
+                         CATALOG['data'][1]]}
+        catalog = llm_chess.ModelCatalog(fetch=lambda: data)
+        catalog.get()
+        return catalog
+
+    def test_move_schema(self):
+        board = chess.Board()
+        schema = llm_chess.move_schema(board, {})
+        self.assertEqual(schema['properties']['move']['enum'], sorted(m.uci() for m in board.legal_moves))
+        self.assertEqual((schema['required'], schema['additionalProperties']), (['move'], False))
+        both = llm_chess.move_schema(board, {'opponent_human': True, 'draw_offered': True})
+        self.assertEqual(both['required'], ['move', 'offer_draw', 'draw'])
+        self.assertEqual(both['properties']['draw']['enum'], ['accept', 'decline'])
+        promo = llm_chess.move_schema(chess.Board('8/4P3/8/8/8/k7/8/K7 w - - 0 1'), {})
+        self.assertIn('e7e8q', promo['properties']['move']['enum'])
+
+    def test_structured_payload_only_for_supporting_models(self):
+        server = FakeOpenRouter(self, chunks=[json.dumps({'choices': [{'message': {
+            'content': '{"move":"e2e4","offer_draw":false}'}}]})])
+        arena = self.make_arena(llm_chess.openrouter)
+        arena.catalog = self.structured_catalog()
+        arena.start({'white': 'openai/gpt-x', 'black_player': 'human', 'constrain_moves': True})
+        self.wait_human_turn(arena, 1)
+        self.assertTrue(arena.config['white_structured'])
+        body = server.requests[0]
+        schema = body['response_format']['json_schema']
+        self.assertEqual((body['response_format']['type'], schema['strict']), ('json_schema', True))
+        self.assertEqual(len(schema['schema']['properties']['move']['enum']), 20)
+        self.assertIn('offer_draw', schema['schema']['properties'])
+        self.assertEqual(body['provider'], {'require_parameters': True})
+        arena.stop()
+        arena.worker.join(2)
+        server.requests.clear()
+        arena.start({'white': 'meta/llama:free', 'black_player': 'human', 'constrain_moves': True})
+        self.wait_human_turn(arena, 1)
+        self.assertFalse(arena.config['white_structured'])
+        self.assertNotIn('response_format', server.requests[0])
+        arena.stop()
+        arena.worker.join(2)
+        with self.assertRaisesRegex(ValueError, 'constrain_moves'):
+            arena.start(dict(HOT_SEAT, constrain_moves='yes'))
+
+    def test_legal_only_games_have_their_own_leaderboard_key(self):
+        record = {'id': '20261129T100000Z-0000aa', 'config': {'white': 'a/x', 'black': 'b/y', 'white_structured': True},
+                  'moves': [], 'attempts': []}
+        sides = llm_chess.summarize(record)['sides']
+        self.assertEqual((sides['White']['key'], sides['Black']['key']), ('a/x · legal-only', 'b/y'))
+
+    def test_local_model_routing_and_think_tags(self):
+        local = FakeChatServer(self, reply='<think>Center control matters.</think>{"move":"d2d4"}')
+        router = llm_chess.CliRouter({}, local_url=local.url)
+        arena = self.make_arena(router)
+        arena.start({'white': 'local/llama3.2', 'black_player': 'human', 'white_reasoning': 'low'})  # no key needed
+        self.wait_human_turn(arena, 1)
+        request = local.requests[0]
+        self.assertEqual((request['path'], request['auth'], request['body']['model']), ('/v1/chat/completions', None, 'llama3.2'))
+        self.assertEqual(request['body']['reasoning_effort'], 'low')
+        self.assertEqual(arena.moves[0]['san'], 'd4')
+        self.assertEqual(arena.moves[0]['reasoning'], 'Center control matters.')
+        self.assertIn('local/llama3.2', [m['id'] for m in router.models()])
+
+    def test_local_stream_think_tags_live(self):
+        chunks = sse({'choices': [{'delta': {'content': '<think>Weighing '}}]},
+                     {'choices': [{'delta': {'content': 'e4.</think>{"move":"e2e4"}'}, 'finish_reason': 'stop'}]}, '[DONE]')
+        local = FakeChatServer(self, stream_chunks=chunks)
+        control, seen = llm_chess.RequestControl(), []
+        control.on_progress = lambda reasoning, content: seen.append(reasoning)
+        router = llm_chess.CliRouter({}, local_url=local.url)
+        result = router({'white': 'local/qwen', 'black': 'x', 'max_tokens': 50, 'stream_reasoning': True},
+                        chess.Board(), [], '', 5, control, {})
+        self.assertEqual((result['content'], result['reasoning']), ('{"move":"e2e4"}', 'Weighing e4.'))
+        self.assertIn('Weighing', seen)
+
+    def test_local_server_down(self):
+        router = llm_chess.CliRouter({}, local_url='http://127.0.0.1:9/v1')
+        self.assertEqual(router.models(), [])
+        with self.assertRaisesRegex(llm_chess.ApiError, 'Local model server') as caught:
+            router({'white': 'local/x', 'black': 'y', 'max_tokens': 50}, chess.Board(), [], '', 2,
+                   llm_chess.RequestControl(), {})
+        self.assertTrue(caught.exception.retryable)
+
+
 class HttpTests(ArenaTestCase):
     def setUp(self):
         super().setUp()
