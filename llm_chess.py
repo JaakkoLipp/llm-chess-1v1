@@ -11,6 +11,10 @@ Human players move by clicking the board or typing SAN/UCI (Nf3, e7e8q); human
 turns are untimed unless "Seconds / human turn" is set. A human may resign,
 take back moves (unless disabled), and offer a draw with a move. An LLM facing a
 human may offer or accept draws; LLM-vs-LLM prompts never mention draw offers.
+Model IDs are checked against OpenRouter's public model list before a game, each
+LLM's tokens and cost (credits) are shown live, and the "rich" prompt style adds a
+board diagram and numbered PGN ("classic" keeps the v1.0-v1.3 prompt). Games can
+start from any legal FEN position.
 PGN and JSON records are saved after every move in ./chess_games (configurable).
 Keys entered in the UI are kept in server memory only, never in game files.
 The app binds only to the local machine.
@@ -71,7 +75,7 @@ class TurnAbandoned(Exception):
     """The position changed (takeback) while an LLM request was in flight."""
 
 
-APP_VERSION = '1.3.0'
+APP_VERSION = '1.4.0'
 REASONING_EFFORTS = ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 PROMPT_STYLES = ('classic', 'rich')
 # Final (non-retryable) OpenRouter statuses and what the user should do about them.
@@ -212,7 +216,8 @@ def openrouter_result(status, raw, retry_after, model):
         detail = provider_error_detail(raw)
         retryable = status in (408, 429) or status >= 500
         message = OPENROUTER_FINAL.get(status, f'OpenRouter HTTP {status}')
-        raise ApiError(message + (': ' + detail if detail else ''), retryable,
+        joiner = ' Details: ' if message.endswith('.') else ': '
+        raise ApiError(message + (joiner + detail if detail else ''), retryable,
                        retry_after if retryable else None)
     data = json.loads(raw)
     if data.get('error'):
@@ -1038,7 +1043,10 @@ class Arena:
                           'takebacks_allowed': bool(self.config.get('takebacks', True)) and 'human' in players.values(),
                           'draw_offer': offer,
                           'can_offer_draw': human_to_move,
-                          'can_answer_draw': human_to_move and offer is not None and offer != active,'remaining': max(0, self.deadline - time.monotonic()) if self.deadline else None,
+                          'can_answer_draw': human_to_move and offer is not None and offer != active,
+                          'remaining': max(0, self.deadline - time.monotonic()) if self.deadline else None,
+                          'turn_elapsed': (time.monotonic() - self.turn_started
+                                           if self.status == 'running' and self.turn_started else None),
                           'turn_limit': self.turn_limit,
                           'active': 'White' if self.board.turn else 'Black',
                           'player_types': players,
@@ -1060,100 +1068,186 @@ class Arena:
 HTML = r'''<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LLM Chess Arena</title><style>
-:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#101917;color:#edf3ef}
-*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;padding:32px;max-width:1260px;margin-inline:auto}
-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:26px}h1{font-size:29px;margin:0}h2{font-size:17px;margin:0}h3{font-size:12px;margin:0;color:#dfeee5;letter-spacing:1px;text-transform:uppercase}p{color:#a9bcb2;font-size:14px;line-height:1.5}
-.tag{font-size:12px;color:#abd5bd;border:1px solid #3a5748;padding:6px 10px;border-radius:20px}
-.layout{display:grid;grid-template-columns:minmax(320px,1.2fr) minmax(320px,1fr);gap:24px}.panel{background:#192521;border:1px solid #30443a;border-radius:16px;padding:20px}
-.fields{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px}.side{display:grid;gap:10px;align-content:start}.small-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:14px 0}
-label{display:block;font-size:12px;color:#b2c7ba}input,select{width:100%;padding:11px;margin-top:6px;background:#101917;border:1px solid #40584b;border-radius:7px;color:#fff;min-width:0}input:focus,select:focus{outline:2px solid #94cba9}
-button,.download{border:1px solid #466050;border-radius:7px;background:#263c30;color:#eff8f1;padding:10px 16px;cursor:pointer;font:inherit;font-size:13px;text-decoration:none}
-button.primary{background:#acd6ba;color:#102519;border:0;font-weight:650}button.danger{border-color:#80513f;background:#3b2720}button:disabled{opacity:.4;cursor:not-allowed}.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-#board{max-width:560px;margin:0 auto}#board svg{display:block;width:100%;height:auto}#board svg *{pointer-events:none}#board svg rect.square{pointer-events:auto}#board.interactive rect.square{cursor:pointer}
-.player{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:13px 5px;font-size:14px;overflow-wrap:anywhere}.player span{color:#a9bcb2;font-size:12px}
-.play{max-width:560px;margin:4px auto 0;display:grid;gap:10px}.controls{max-width:560px;margin:12px auto 0;display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
-.check{display:flex;gap:8px;align-items:center;font-size:13px;color:#b2c7ba;cursor:pointer}.check input{width:auto;margin:0;padding:0;accent-color:#acd6ba}
-.offer{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 12px;border:1px solid #8a7a45;background:#2c2a1a;border-radius:9px}.offer span{flex:1 1 180px;font-size:14px;color:#f1e2b0}.play form{display:flex;gap:8px}.play input{margin-top:0}.play p{margin:0;font-size:13px}.promotion{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.promotion button{font-size:14px}.promotion span{font-size:13px;color:#a9bcb2}
-.clock{font-size:32px;font-variant-numeric:tabular-nums;font-weight:650}.status{display:flex;justify-content:space-between;align-items:center;margin:18px 0 8px;gap:12px}.status p{margin:5px 0}.bar{height:4px;background:#30443a;border-radius:5px;margin-bottom:20px;overflow:hidden}#fill{height:100%;background:#acd6ba;width:0;transition:width .1s linear}
-.log{max-height:300px;overflow:auto;margin:16px 0}table{width:100%;border-collapse:collapse;font-size:14px;text-align:left}th{color:#a8beb0;font-size:11px;text-transform:uppercase;letter-spacing:1px;position:sticky;top:0;background:#192521}td,th{padding:10px 7px;border-bottom:1px solid #30443a}td small{color:#a4b7ab;margin-left:8px;font-variant-numeric:tabular-nums}.empty{padding:32px 0;text-align:center;color:#8aa394}.notice{color:#e8bc82;min-height:20px;font-size:13px;margin:12px 0}details{margin-top:16px;font-size:13px;color:#a9bcb2}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto;font-size:11px}summary{cursor:pointer}.footnote{font-size:12px;margin-bottom:0}
-@media(max-width:800px){body{padding:18px}.layout{grid-template-columns:1fr}header{gap:10px}.fields{grid-template-columns:1fr}}
+:root{color-scheme:light dark;--bg:#0f1715;--panel:#17221e;--panel2:#1d2b26;--border:#2c4037;--text:#ecf3ef;--muted:#9fb4a9;--accent:#a8d5b8;--accent-text:#0f2418;--warn:#e8bc82;--danger:#3b2720;--danger-border:#80513f;--offer-bg:#2c2a1a;--offer-border:#8a7a45;--offer-text:#f1e2b0;--focus:#94cba9;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+@media (prefers-color-scheme:light){:root{--bg:#f2f5f2;--panel:#fff;--panel2:#f2f5f1;--border:#d3dcd5;--text:#16211c;--muted:#56695f;--accent:#2f6f4f;--accent-text:#fff;--warn:#9a5208;--danger:#fbeae5;--danger-border:#d9a493;--offer-bg:#fff6da;--offer-border:#d8bf6a;--offer-text:#5c470a;--focus:#2f6f4f}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--text)}
+.wrap{max-width:1240px;margin:0 auto;padding:22px}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px}
+h1{font-size:21px;margin:0}h2{font-size:16px;margin:0}h3{font-size:12px;margin:0;letter-spacing:1px;text-transform:uppercase;color:var(--muted)}
+.tag{font-size:11px;color:var(--muted);border:1px solid var(--border);padding:5px 9px;border-radius:20px;white-space:nowrap}
+.layout{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(320px,1fr);gap:24px;align-items:start}
+.board-col{display:grid;gap:10px;width:100%;max-width:600px;justify-self:center}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:18px}
+.statusline{display:flex;align-items:baseline;gap:4px 10px;flex-wrap:wrap;min-height:26px}.statusline b{font-size:18px}.statusline span{color:var(--muted);font-size:14px}
+.pcard{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 12px;background:var(--panel);border:1px solid var(--border);border-radius:12px}
+.pcard.active{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.pc-main{display:flex;align-items:center;gap:10px;min-width:0}.pc-name{font-weight:600;overflow-wrap:anywhere}.pc-sub{display:block;font-size:12px;color:var(--muted)}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--border);flex:none}.pcard.active .dot{background:var(--accent)}.pcard.thinking .dot{animation:pulse 1s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.2}}@media (prefers-reduced-motion:reduce){.pcard.thinking .dot{animation:none}}
+.pc-clock{font-variant-numeric:tabular-nums;font-size:20px;font-weight:650;min-width:70px;text-align:right}.pc-clock.low{color:var(--warn)}.pc-clock.up{color:var(--muted);font-weight:500}
+#board svg{display:block;width:100%;height:auto;border-radius:6px}#board svg *{pointer-events:none}#board svg rect.square{pointer-events:auto}#board.interactive rect.square{cursor:pointer}
+label{display:block;font-size:12px;color:var(--muted)}
+input,select{width:100%;padding:10px;margin-top:5px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--text);font:inherit;font-size:14px;min-width:0}
+input:focus-visible,select:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+button{border:1px solid var(--border);border-radius:8px;background:var(--panel2);color:var(--text);padding:9px 14px;cursor:pointer;font:inherit;font-size:13px}
+button.primary{background:var(--accent);color:var(--accent-text);border-color:transparent;font-weight:650}button.danger{background:var(--danger);border-color:var(--danger-border)}
+button.link{background:none;border:0;padding:0;color:var(--accent);text-decoration:underline}button:disabled{opacity:.45;cursor:not-allowed}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.spread{justify-content:space-between}
+.presets{margin:12px 0 14px}.presets button{font-size:12px;padding:7px 10px}
+.sides{display:grid;grid-template-columns:1fr 1fr;gap:12px}.side{display:grid;gap:10px;align-content:start;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--panel2);min-width:0}
+.seg{display:inline-flex;border:1px solid var(--border);border-radius:9px;overflow:hidden;width:max-content}.seg label{margin:0;color:var(--text);position:relative}.seg input{position:absolute;opacity:0;width:1px;height:1px;margin:0}.seg span{display:block;padding:6px 14px;font-size:13px;cursor:pointer}.seg input:checked+span{background:var(--accent);color:var(--accent-text);font-weight:600}.seg input:focus-visible+span{outline:2px solid var(--focus);outline-offset:-2px}
+.hint{font-size:12px;color:var(--muted);margin-top:4px;line-height:1.4}
+details.adv{margin-top:14px;border-top:1px solid var(--border);padding-top:12px}details.adv summary{cursor:pointer;font-size:13px;color:var(--muted)}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:12px}.full{grid-column:1/-1}
+.check{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--text);cursor:pointer}.check input{width:auto;margin:0;padding:0;accent-color:var(--accent)}
+.notice{color:var(--warn);font-size:13px;margin-top:8px;overflow-wrap:anywhere}.notice:empty{display:none}
+.keybox{padding:12px;border:1px dashed var(--border);border-radius:12px;margin-bottom:14px}
+.result{padding:14px;border-radius:12px;background:var(--panel2);border:1px solid var(--border);margin-bottom:14px}.result b{font-size:18px;display:block}.result p{margin:4px 0 12px;color:var(--muted);font-size:14px}
+.moves{display:grid;grid-template-columns:40px 1fr 1fr;max-height:330px;overflow:auto;font-size:14px;border:1px solid var(--border);border-radius:10px;margin-top:10px}
+.moves>div{padding:7px 9px;border-bottom:1px solid var(--border)}.moves .n{color:var(--muted);font-variant-numeric:tabular-nums}.moves .last{background:var(--panel2);font-weight:650}.moves small{color:var(--muted);margin-left:6px;font-size:11px;font-weight:400}.moves .empty{grid-column:1/-1;padding:26px 0;text-align:center;color:var(--muted);border:0}
+.totals{font-size:12px;color:var(--muted);margin-top:8px}
+.reqwrap{max-height:260px;overflow:auto;margin-top:10px}table{width:100%;border-collapse:collapse;font-size:12px}th,td{padding:6px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}th{color:var(--muted);font-weight:500}td.err{color:var(--warn);overflow-wrap:anywhere}
+.play{display:grid;gap:10px}.play form{display:flex;gap:8px}.play input{margin-top:0}.play p{margin:0;font-size:13px;color:var(--muted)}
+.promotion{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.promotion span{font-size:13px;color:var(--muted)}
+.offer{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 12px;border:1px solid var(--offer-border);background:var(--offer-bg);border-radius:10px}.offer span{flex:1 1 180px;font-size:14px;color:var(--offer-text)}
+.controls{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+@media(max-width:860px){.wrap{padding:14px}.layout{grid-template-columns:1fr}.sides{grid-template-columns:1fr}body.setup .side-col{order:-1}}
 </style>
-<header><div><h1>LLM Chess Arena</h1><p>Models or humans. One board. Every move on the clock.</p></div><span class="tag" id="mode">LOCAL</span></header>
-<main class="layout"><section class="panel"><div class="player"><b id="topName">Black</b><span id="topSide">BLACK</span></div><div id="board" aria-label="Live chessboard"></div><div class="player"><b id="bottomName">White</b><span id="bottomSide">WHITE</span></div>
-<div class="play" id="playBar" hidden><div class="offer" id="offerBanner" role="status" hidden><span id="offerText"></span><button type="button" class="primary" id="acceptDraw">Accept draw</button><button type="button" id="declineDraw">Decline</button></div><p id="playHint">Click a piece, then a highlighted square. Or type a move.</p>
+<div class="wrap"><header><h1>LLM Chess Arena</h1><span class="tag" id="mode">LOCAL</span></header>
+<main class="layout">
+<section class="board-col" aria-label="Game board">
+<div class="statusline" aria-live="polite"><b id="status">Ready</b><span id="reason">Connecting…</span></div>
+<div class="pcard" id="topCard"><div class="pc-main"><span class="dot"></span><div><span class="pc-name">Black</span><span class="pc-sub"></span></div></div><div class="pc-clock"></div></div>
+<div id="board" aria-label="Chessboard"></div>
+<div class="pcard" id="bottomCard"><div class="pc-main"><span class="dot"></span><div><span class="pc-name">White</span><span class="pc-sub"></span></div></div><div class="pc-clock"></div></div>
+<div class="play" id="playBar" hidden>
+<div class="offer" id="offerBanner" role="status" hidden><span id="offerText"></span><button type="button" class="primary" id="acceptDraw">Accept draw</button><button type="button" id="declineDraw">Decline</button></div>
+<p id="playHint">Click a piece, then a highlighted square. Or type a move.</p>
 <div class="promotion" id="promotion" hidden><span>Promote to</span><button type="button" data-piece="q">Queen</button><button type="button" data-piece="r">Rook</button><button type="button" data-piece="b">Bishop</button><button type="button" data-piece="n">Knight</button><button type="button" id="promoCancel">Cancel</button></div>
-<form id="moveForm"><input id="typed" autocomplete="off" spellcheck="false" maxlength="16" placeholder="e4, Nf3, O-O or e7e8q" aria-label="Type your move"><button class="primary" type="submit">Play</button></form><label class="check" id="offerRow"><input type="checkbox" id="offerDraw"> Offer a draw with my move</label></div>
-<div class="controls" id="controls" hidden><button type="button" id="takeback">Take back</button><button type="button" class="danger" id="resign">Resign</button></div></section>
-<section><div class="panel"><h2>Match setup</h2>
-<form id="connection" style="margin-top:16px"><label>OpenRouter API key<input id="api_key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your OpenRouter key" maxlength="1024" required></label><div class="actions" style="margin-top:10px"><button id="connect" type="submit">Use key for this session</button><span id="connectionStatus" class="footnote">Key required</span></div><p class="footnote">Needed only for LLM players. Kept in server memory for this session. Sent only to this local server and OpenRouter; never saved in game logs. Model requests use your OpenRouter credits.</p></form>
-<form id="setup"><div class="fields">
-<div class="side"><h3>White</h3><label>White player<select id="white_player"><option value="llm">LLM (OpenRouter)</option><option value="human">Human</option></select></label><label id="whiteModelRow">White model ID<input id="white" required placeholder="Enter an OpenRouter model ID" maxlength="200"></label><label id="whiteReasoningRow">White reasoning effort<select id="white_reasoning"><option value="default">Model default</option><option value="none">None</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div>
-<div class="side"><h3>Black</h3><label>Black player<select id="black_player"><option value="llm">LLM (OpenRouter)</option><option value="human">Human</option></select></label><label id="blackModelRow">Black model ID<input id="black" required placeholder="Enter an OpenRouter model ID" maxlength="200"></label><label id="blackReasoningRow">Black reasoning effort<select id="black_reasoning"><option value="default">Model default</option><option value="none">None</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div></div>
-<p class="footnote" id="reasoningNote">Choose an effort supported by each model. Model default leaves reasoning unchanged. Higher effort may need more tokens and a longer turn limit; reasoning usually shares the request's token budget.</p>
-<div class="small-fields"><label id="llmSecondsRow">Seconds / LLM turn<input id="turn_seconds" type="number" value="120" min="1" max="600" required></label><label id="humanSecondsRow">Seconds / human turn (0 = untimed)<input id="human_seconds" type="number" value="0" min="0" max="3600" required></label><label>Move cap (0 = none)<input id="max_moves" type="number" value="0" min="0" max="1000" required></label><label id="tokensRow">Tokens / request<input id="max_tokens" type="number" value="8192" min="64" max="32768" required></label></div>
-<label class="check" id="takebacksRow" style="margin-bottom:14px"><input type="checkbox" id="takebacks" checked> Allow takebacks</label>
-<div class="actions"><button class="primary" id="start">Start game</button><button type="button" id="stop" disabled>Stop</button></div></form><div class="notice" id="notice" role="alert"></div>
-<p class="footnote">Starts from the standard position and plays automatically until a result. LLM retries share the LLM turn deadline. Human turns are untimed unless you set a limit; running out of time loses. Claimable draws are accepted automatically. Leave the move cap at 0 for a full match.</p></div>
-<div class="panel" style="margin-top:18px"><div class="status"><div><h2 id="status" aria-live="polite">Ready</h2><p id="reason">Connecting to the local server…</p></div><div class="clock" id="clock">—</div></div><div class="bar"><div id="fill"></div></div>
-<div class="log" id="log"><div class="empty">The first move will appear here.</div></div>
-<div class="actions"><button id="pgn" type="button">Download PGN</button><button id="json" type="button">Download JSON log</button></div><details><summary>Request details &amp; errors</summary><pre id="details">No requests yet.</pre></details></div></section></main>
+<form id="moveForm"><input id="typed" autocomplete="off" spellcheck="false" maxlength="16" placeholder="e4, Nf3, O-O or e7e8q" aria-label="Type your move"><button class="primary" type="submit">Play</button></form>
+<label class="check" id="offerRow"><input type="checkbox" id="offerDraw"> Offer a draw with my move</label></div>
+<div class="controls" id="controls" hidden><button type="button" id="takeback">Take back</button><button type="button" class="danger" id="resign">Resign</button></div>
+<div class="notice" id="playNotice" role="alert"></div>
+</section>
+<aside class="side-col">
+<section class="panel" id="setupPanel" hidden>
+<div class="row spread"><h2>New game</h2><button type="button" class="link" id="backToGame" hidden>Back to last game</button></div>
+<div class="row presets" role="group" aria-label="Quick setups"><button type="button" data-preset="white">Play White vs LLM</button><button type="button" data-preset="black">Play Black vs LLM</button><button type="button" data-preset="llm">LLM vs LLM</button><button type="button" data-preset="hot">Two players</button></div>
+<form id="keyForm" class="keybox" hidden><label>OpenRouter API key<input id="api_key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your OpenRouter key" maxlength="1024" required></label><div class="row" style="margin-top:8px"><button type="submit" id="connect">Use key</button><span class="hint">Needed for LLM players. Kept in this server's memory only, never written to game files. Requests use your OpenRouter credits.</span></div><div class="notice" id="keyNotice" role="alert"></div></form>
+<div class="hint" id="keyReady" hidden style="margin-bottom:12px">OpenRouter key loaded for this session. <button type="button" class="link" id="changeKey">Change</button></div>
+<form id="setup"><div class="sides">
+<div class="side"><div class="row spread"><h3>White</h3><div class="seg" role="radiogroup" aria-label="White player"><label><input type="radio" name="white_player" value="llm" checked><span>LLM</span></label><label><input type="radio" name="white_player" value="human"><span>Human</span></label></div></div>
+<p class="hint" id="whiteHumanNote" hidden style="margin:0">White moves on the board: click a piece, or type a move.</p><label id="whiteModelRow">Model ID<input id="white" list="modelList" required placeholder="e.g. provider/model" maxlength="200" autocomplete="off" spellcheck="false"><div class="hint" id="whiteHint"></div></label>
+<label id="whiteReasoningRow">Reasoning effort<select id="white_reasoning"><option value="default">Model default</option><option value="none">None</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div>
+<div class="side"><div class="row spread"><h3>Black</h3><div class="seg" role="radiogroup" aria-label="Black player"><label><input type="radio" name="black_player" value="llm" checked><span>LLM</span></label><label><input type="radio" name="black_player" value="human"><span>Human</span></label></div></div>
+<p class="hint" id="blackHumanNote" hidden style="margin:0">Black moves on the board: click a piece, or type a move.</p><label id="blackModelRow">Model ID<input id="black" list="modelList" required placeholder="e.g. provider/model" maxlength="200" autocomplete="off" spellcheck="false"><div class="hint" id="blackHint"></div></label>
+<label id="blackReasoningRow">Reasoning effort<select id="black_reasoning"><option value="default">Model default</option><option value="none">None</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div></div>
+<datalist id="modelList"></datalist>
+<div class="row" style="margin-top:10px"><button type="button" id="swapBtn">Swap sides</button></div>
+<details class="adv" id="advanced"><summary>Advanced settings</summary><div class="grid2">
+<label id="llmSecondsRow">Seconds per LLM turn<input id="turn_seconds" type="number" value="120" min="1" max="600" required></label>
+<label id="humanSecondsRow">Seconds per human turn (0 = untimed)<input id="human_seconds" type="number" value="0" min="0" max="3600" required></label>
+<label>Move cap (0 = none)<input id="max_moves" type="number" value="0" min="0" max="1000" required></label>
+<label id="tokensRow">Tokens per request<input id="max_tokens" type="number" value="8192" min="64" max="32768" required></label>
+<label id="promptRow" class="full">Prompt style<select id="prompt_style"><option value="rich" selected>Rich: board diagram and numbered moves (recommended)</option><option value="classic">Classic: same prompt as v1.0–v1.3, for comparing with older games</option></select></label>
+<label class="full">Start position (FEN, optional)<input id="start_fen" maxlength="100" placeholder="Leave empty for the standard starting position" autocomplete="off" spellcheck="false"></label>
+<label class="check full" id="takebacksRow"><input type="checkbox" id="takebacks" checked> Allow takebacks</label></div>
+<p class="hint">Higher reasoning effort usually needs more tokens and a longer turn. LLM retries share one turn deadline. Claimable draws are accepted automatically.</p></details>
+<div class="row" style="margin-top:16px"><button class="primary" id="startBtn" type="submit">Start game</button><button type="button" id="anywayBtn" hidden>Start anyway</button><span class="hint" id="fenNote" hidden>Starts from the custom position in Advanced settings.</span></div>
+<div class="notice" id="setupNotice" role="alert"></div></form>
+</section>
+<section class="panel" id="gamePanel" hidden>
+<div class="result" id="resultBox" hidden><b id="resultTitle"></b><p id="resultReason"></p><div class="row"><button class="primary" type="button" id="rematch">Rematch</button><button type="button" id="rematchSwap">Rematch, swap colours</button><button type="button" id="newSetup">New setup</button></div></div>
+<div class="row spread"><h2>Moves</h2><button type="button" id="stop" hidden>Stop game</button></div>
+<div class="moves" id="moves" aria-label="Move list"></div>
+<div class="totals" id="totals"></div>
+<div class="row" style="margin-top:12px"><button type="button" id="pgn">Download PGN</button><button type="button" id="json">Download JSON</button></div>
+<details class="adv"><summary>LLM requests (<span id="reqCount">0</span>)</summary><div class="reqwrap"><table><thead><tr><th>Ply</th><th>Side</th><th>Try</th><th>Time</th><th>Tokens</th><th>Credits</th><th>Result</th></tr></thead><tbody id="reqRows"></tbody></table></div></details>
+<div class="notice" id="gameNotice" role="alert"></div>
+</section>
+</aside></main></div>
 <script>
 const token='__TOKEN__';const $=id=>document.getElementById(id);
-const FIELDS=['white_player','black_player','white','black','white_reasoning','black_reasoning','turn_seconds','human_seconds','max_moves','max_tokens'];
-let current=null,receivedAt=0,lastBoard='',lastMoves='',lastAttempts='',notice='',initialized=false,selected=null,promo=null,turnKey='';
-async function api(path,body){const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'X-Arena-Token':token,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});if(!r.ok){const e=await r.json();throw new Error(e.error||'Request failed')}return r;}
+const SIDES=['white','black'],NUMS=['turn_seconds','human_seconds','max_moves','max_tokens'];
+const PRESETS={white:['human','llm'],black:['llm','human'],llm:['llm','llm'],hot:['human','human']};
+let current=null,receivedAt=0,lastBoard='',lastMoves='',lastAttempts='',initialized=false,selected=null,promo=null,turnKey='',view=null,catalog=new Map(),catalogError=null,keyEditing=false,pendingBody=null;
 const cap=t=>t.charAt(0).toUpperCase()+t.slice(1);
-function needsKey(){return $('white_player').value==='llm'||$('black_player').value==='llm';}
-function syncPlayers(){for(const side of ['white','black']){const human=$(side+'_player').value==='human';$(side+'ModelRow').hidden=human;$(side+'ReasoningRow').hidden=human;$(side).required=!human;}
-const llm=needsKey(),human=$('white_player').value==='human'||$('black_player').value==='human';for(const id of ['reasoningNote','llmSecondsRow','tokensRow'])$(id).hidden=!llm;$('humanSecondsRow').hidden=!human;$('takebacksRow').hidden=!human;}
+const say=(id,text)=>{$(id).textContent=text||'';};
+async function api(path,body){const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'X-Arena-Token':token,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});if(!r.ok){let e={};try{e=await r.json();}catch(_){}const err=new Error(e.error||'Request failed');err.code=e.code;throw err;}return r;}
+async function refresh(){try{render(await(await api('/api/state')).json());}catch(e){}}
+function player(side){return document.querySelector('input[name="'+side+'_player"]:checked').value;}
+function setPlayer(side,value){document.querySelector('input[name="'+side+'_player"][value="'+value+'"]').checked=true;}
+function needsKey(){return SIDES.some(s=>player(s)==='llm');}
+function money(v){return v===null||v===undefined?'?':v===0?'free':'$'+(v<1?v.toFixed(3):v.toFixed(2));}
+function modelHint(side){const id=$(side).value.trim(),m=catalog.get(id)||catalog.get(id.split(':')[0]),sel=$(side+'_reasoning');let text='';
+if(m)text=m.name+' · '+money(m.prompt_per_m)+' in / '+money(m.completion_per_m)+' out per 1M tokens'+(m.context?' · '+Math.round(m.context/1000)+'k context':'')+(m.reasoning?' · reasoning':' · no reasoning controls');
+else if(id&&catalog.size)text='Not in OpenRouter\'s model list. Check the ID.';else if(id&&catalogError)text=catalogError;
+say(side+'Hint',text);for(const o of sel.options)o.disabled=!!(m&&o.value!=='default'&&(!m.reasoning||(m.efforts&&!m.efforts.includes(o.value))));if(sel.selectedOptions[0]&&sel.selectedOptions[0].disabled)sel.value='default';}
+function syncSetup(){for(const side of SIDES){const human=player(side)==='human';$(side+'ModelRow').hidden=human;$(side+'ReasoningRow').hidden=human;$(side+'HumanNote').hidden=!human;$(side).required=!human;modelHint(side);}
+const llm=needsKey(),human=SIDES.some(s=>player(s)==='human');for(const id of ['llmSecondsRow','tokensRow','promptRow'])$(id).hidden=!llm;for(const id of ['humanSecondsRow','takebacksRow'])$(id).hidden=!human;$('fenNote').hidden=!$('start_fen').value.trim();keyUI();}
+function keyUI(){const s=current;if(!s)return;const need=!s.demo&&needsKey();$('keyForm').hidden=!need||(s.key_ready&&!keyEditing);$('keyReady').hidden=!need||!s.key_ready||keyEditing;$('startBtn').disabled=!s.can_start||(need&&!s.key_ready);}
+async function loadCatalog(){try{const d=await(await api('/api/models')).json();catalogError=d.error;catalog=new Map(d.models.map(m=>[m.id,m]));$('modelList').replaceChildren(...d.models.map(m=>{const o=document.createElement('option');o.value=m.id;o.label=m.name;return o;}));}catch(e){catalogError='Model list unavailable.';}for(const side of SIDES)modelHint(side);}
+function initForm(s){const c=s.config;for(const side of SIDES){if(c[side+'_player'])setPlayer(side,c[side+'_player']);if(c[side+'_player']==='llm'&&c[side])$(side).value=c[side];else if(s.demo)$(side).value='demo/random-legal';if(c[side+'_reasoning'])$(side+'_reasoning').value=c[side+'_reasoning'];}
+for(const k of NUMS)if(c[k]!==undefined)$(k).value=c[k];if(c.takebacks!==undefined)$('takebacks').checked=c.takebacks;if(c.prompt_style)$('prompt_style').value=c.prompt_style;if('start_fen' in c)$('start_fen').value=c.start_fen||'';syncSetup();}
+function setupBody(){const b={takebacks:$('takebacks').checked,prompt_style:$('prompt_style').value,start_fen:$('start_fen').value.trim()};for(const side of SIDES){b[side+'_player']=player(side);b[side]=$(side).value.trim();b[side+'_reasoning']=$(side+'_reasoning').value;}for(const k of NUMS)b[k]=$(k).value;return b;}
+function rematchBody(swap){const c=current.config,b={takebacks:c.takebacks!==false,prompt_style:c.prompt_style||'classic',start_fen:c.start_fen||'',skip_model_check:true};for(const k of NUMS)b[k]=c[k];
+for(const side of SIDES){const from=swap?(side==='white'?'black':'white'):side;b[side+'_player']=c[from+'_player']||'llm';if(b[side+'_player']==='llm'){b[side]=c[from];b[side+'_reasoning']=c[from+'_reasoning']||'default';}}return b;}
+async function startGame(body,noticeId){say(noticeId,'');$('anywayBtn').hidden=true;try{await api('/api/start',body);view='game';say('playNotice','');await refresh();}catch(e){say(noticeId,e.message);if(e.code==='unknown_model'){pendingBody=Object.assign({},body,{skip_model_check:true});$('anywayBtn').hidden=noticeId!=='setupNotice';}}}
 function squareOf(el){const rect=el&&el.closest?el.closest('rect.square'):null;return rect?[...rect.classList].find(c=>/^[a-h][1-8]$/.test(c))||null:null;}
 function rectFor(sq){return $('board').querySelector('rect.square.'+sq);}
 function decorate(){const svg=$('board').querySelector('svg');if(!svg)return;svg.querySelectorAll('[data-deco]').forEach(e=>e.remove());svg.querySelectorAll('rect.square').forEach(r=>r.style.fill='');
-const live=!!(current&&current.human_to_move);$('board').classList.toggle('interactive',live);if(!live||!selected)return;
-const from=rectFor(selected);if(from)from.style.fill='#9fc27a';const done=new Set();
+const live=!!(current&&current.human_to_move);$('board').classList.toggle('interactive',live);if(!live||!selected)return;const from=rectFor(selected);if(from)from.style.fill='#9fc27a';const done=new Set();
 for(const uci of current.legal_moves){const to=uci.slice(2,4);if(!uci.startsWith(selected)||done.has(to))continue;done.add(to);const r=rectFor(to);if(!r)continue;const size=parseFloat(r.getAttribute('width'));const c=document.createElementNS('http://www.w3.org/2000/svg','circle');c.setAttribute('cx',parseFloat(r.getAttribute('x'))+size/2);c.setAttribute('cy',parseFloat(r.getAttribute('y'))+size/2);c.setAttribute('r',size*.17);c.setAttribute('fill','rgba(16,37,25,.5)');c.setAttribute('data-deco',to);svg.append(c);}}
 function clearSelection(){selected=null;promo=null;$('promotion').hidden=true;decorate();}
-async function refresh(){try{render(await(await api('/api/state')).json());}catch(e){}}
-async function act(path,body){notice='';try{await api(path,body);clearSelection();await refresh();return true;}catch(e){notice=e.message;$('notice').textContent=notice;return false;}}
+async function act(path,body){say('playNotice','');try{await api(path,body);clearSelection();await refresh();return true;}catch(e){say('playNotice',e.message);return false;}}
 async function play(move){if(await act('/api/move',{move,offer_draw:$('offerDraw').checked})){$('typed').value='';$('offerDraw').checked=false;}}
-function render(s){current=s;receivedAt=performance.now();$('mode').textContent=(s.demo?'DEMO · RANDOM MOVES':'OPENROUTER · 1v1')+' · v'+s.app_version;
-if(!initialized){for(const k of FIELDS){const side=k==='white'||k==='black'?k:null;const human=side&&s.config[side+'_player']==='human';if(s.config[k]!==undefined&&!human)$(k).value=s.config[k];else if(side&&s.demo)$(k).value='demo/random-legal';}if(s.config.takebacks!==undefined)$('takebacks').checked=s.config.takebacks;syncPlayers();initialized=true;}
-$('connection').hidden=s.demo;$('connectionStatus').textContent=s.key_ready?'Key loaded · verified when a match starts':(needsKey()?'Key required for LLM players':'Not needed for human-only games');$('connect').disabled=!s.can_start;$('api_key').disabled=!s.can_start;
+function fmt(sec){sec=Math.max(0,sec);if(sec<60)return sec.toFixed(1)+'s';const m=Math.floor(sec/60),r=Math.floor(sec%60);return m+':'+String(r).padStart(2,'0');}
+function tokensOf(a){const u=(a.response||{}).usage||{};return (u.prompt_tokens||0)+(u.completion_tokens||0);}
+function card(pos,side,s){const el=$(pos+'Card'),Side=cap(side),type=s.player_types[side],t=(s.usage_totals||{})[Side];const active=s.status==='running'&&s.active===Side;
+el.classList.toggle('active',active);el.classList.toggle('thinking',active&&type==='llm');if(!active){const c=el.querySelector('.pc-clock');c.textContent='';c.className='pc-clock';}el.querySelector('.pc-name').textContent=s.config[side]||(type==='human'?'Human':Side);
+let sub=Side+' · '+(type==='human'?'Human':'LLM');if(type==='llm'&&t&&t.requests)sub+=' · '+(t.prompt_tokens+t.completion_tokens).toLocaleString()+' tokens · '+t.cost.toFixed(4)+' credits';el.querySelector('.pc-sub').textContent=sub;}
+function renderMoves(s){const signature=JSON.stringify(s.moves);if(signature===lastMoves)return;lastMoves=signature;const box=$('moves');box.replaceChildren();
+if(!s.moves.length){const e=document.createElement('div');e.className='empty';e.textContent=s.id?'No moves yet.':'Moves will appear here.';box.append(e);return;}
+const first=s.moves[0].side==='Black';const cells=first?[null,...s.moves]:s.moves.slice();const startNo=s.config.start_fen?parseInt(s.config.start_fen.split(' ')[5],10)||1:1;
+for(let i=0;i<cells.length;i+=2){const n=document.createElement('div');n.className='n';n.textContent=(startNo+i/2)+'.';box.append(n);for(const move of [cells[i],cells[i+1]]){const d=document.createElement('div');if(move){d.textContent=move.san+(move.offer_draw?' (=)':'');d.title=move.model+' · '+move.uci+(move.offer_draw?' · draw offered':'');const t=document.createElement('small');t.textContent=move.seconds.toFixed(1)+'s';d.append(t);if(move===s.moves[s.moves.length-1])d.className='last';}else d.textContent=i===0&&first?'…':'';box.append(d);}}
+box.scrollTop=box.scrollHeight;}
+function renderRequests(s){const signature=JSON.stringify(s.attempts);if(signature===lastAttempts)return;lastAttempts=signature;say('reqCount',String(s.attempts.length));const rows=$('reqRows');rows.replaceChildren();
+for(const a of s.attempts.slice().reverse()){const tr=document.createElement('tr');const cost=((a.response||{}).usage||{}).cost;for(const [text,cls] of [[a.ply],[a.side],[a.attempt],[a.seconds.toFixed(1)+'s'],[tokensOf(a)||'—'],[typeof cost==='number'?cost.toFixed(4):'—'],[a.error||'OK',a.error?'err':'']]){const td=document.createElement('td');td.textContent=text;if(cls)td.className=cls;tr.append(td);}rows.append(tr);}
+const t=s.usage_totals||{},spent=['White','Black'].filter(k=>t[k]&&t[k].requests);say('totals',spent.length?'Spent: '+spent.map(k=>k+' '+t[k].cost.toFixed(4)+' credits ('+t[k].requests+' requests)').join(' · '):'');}
+function render(s){current=s;receivedAt=performance.now();$('mode').textContent=(s.demo?'DEMO · random mover':'OpenRouter')+' · v'+s.app_version;if(!initialized){initForm(s);initialized=true;}
+const running=s.status==='running',humans=Object.values(s.player_types).filter(p=>p==='human').length;if(running)view='game';else if(view===null)view=s.id?'game':'setup';
+$('setupPanel').hidden=view!=='setup';$('gamePanel').hidden=view!=='game';$('backToGame').hidden=!s.id;document.body.classList.toggle('setup',view==='setup');keyUI();
+say('status',running?(s.human_to_move&&humans===1?'Your move':s.active+' to move'):(s.result!=='*'?'Game over · '+s.result:(s.id?cap(s.status):'Ready')));say('reason',s.id?s.reason:'Choose players, then start a game.');
 const key=s.id+':'+s.moves.length+':'+s.status+':'+s.human_to_move;if(key!==turnKey){turnKey=key;selected=null;promo=null;$('promotion').hidden=true;$('offerDraw').checked=false;}
 if(s.svg!==lastBoard){$('board').innerHTML=s.svg;lastBoard=s.svg;}decorate();
-const top=s.orientation==='black'?'white':'black',bottom=top==='white'?'black':'white';
-$('topName').textContent=s.config[top]||cap(top);$('topSide').textContent=top.toUpperCase();$('bottomName').textContent=s.config[bottom]||cap(bottom);$('bottomSide').textContent=bottom.toUpperCase();
-const humans=Object.values(s.player_types).filter(p=>p==='human').length;
-$('status').textContent=s.status==='running'?(s.human_to_move&&humans===1?'Your move · '+s.active:s.active+' to move'):(s.result==='*'?cap(s.status):'Game over · '+s.result);
-$('reason').textContent=s.reason;$('start').disabled=!s.can_start||(needsKey()&&!s.key_ready);$('start').textContent=s.id?'New game':'Start game';$('stop').disabled=s.status!=='running';
-$('controls').hidden=!(s.status==='running'&&humans>0);$('takeback').hidden=!s.takebacks_allowed;$('takeback').disabled=!s.can_takeback;
-$('resign').hidden=!s.resign_side;if(s.resign_side)$('resign').textContent='Resign as '+s.resign_side;
-$('offerBanner').hidden=!s.can_answer_draw;if(s.can_answer_draw){const who=s.draw_offer.toLowerCase();$('offerText').textContent=s.draw_offer+(s.player_types[who]==='llm'?' ('+s.config[who]+')':'')+' offers a draw. Making a move declines it.';}
-$('offerRow').hidden=!s.can_offer_draw||s.can_answer_draw;
+const top=s.orientation==='black'?'white':'black';card('top',top,s);card('bottom',top==='white'?'black':'white',s);
 $('playBar').hidden=!s.human_to_move;$('playHint').textContent=(humans===2?s.active+' to move. ':'')+'Click a piece, then a highlighted square. Or type a move.';
-document.querySelectorAll('#setup input, #setup select').forEach(e=>e.disabled=!s.can_start);
-$('notice').textContent=notice||s.storage_error||(!s.key_ready&&needsKey()?'Add your OpenRouter key, or set both players to Human.':'');
-const signature=JSON.stringify(s.moves);if(signature!==lastMoves){lastMoves=signature;const log=$('log');log.replaceChildren();if(!s.moves.length){const e=document.createElement('div');e.className='empty';e.textContent='The first move will appear here.';log.append(e);}else{const table=document.createElement('table');table.innerHTML='<thead><tr><th>Move</th><th>White</th><th>Black</th></tr></thead>';const body=document.createElement('tbody');for(let i=0;i<s.moves.length;i+=2){const tr=document.createElement('tr');const number=document.createElement('td');number.textContent=i/2+1;tr.append(number);for(const move of [s.moves[i],s.moves[i+1]]){const td=document.createElement('td');if(move){td.textContent=move.san+(move.offer_draw?' (=)':'');td.title=move.model+' · '+move.uci+(move.offer_draw?' · draw offered':'');const timing=document.createElement('small');timing.textContent=move.seconds.toFixed(1)+'s';td.append(timing);}else{td.textContent='—';}tr.append(td);}body.append(tr);}table.append(body);log.append(table);log.scrollTop=log.scrollHeight;}}
-const attempts=JSON.stringify(s.attempts);if(attempts!==lastAttempts){lastAttempts=attempts;$('details').textContent=s.attempts.length?JSON.stringify(s.attempts,null,2):'No requests yet.';}
-$('pgn').disabled=!s.id;$('json').disabled=!s.id;}
-async function poll(){try{render(await(await api('/api/state')).json());}catch(e){$('notice').textContent='Connection lost: '+e.message;$('start').disabled=true;$('stop').disabled=true;current=null;$('clock').textContent='—';}setTimeout(poll,350);}
-setInterval(()=>{if(!current)return;const r=current.remaining;if(r===null){$('clock').textContent=current.human_to_move?'∞':'—';$('fill').style.width='0';return;}const left=Math.max(0,r-(performance.now()-receivedAt)/1000);const limit=current.turn_limit||current.config.turn_seconds;$('clock').textContent=left.toFixed(1)+'s';$('fill').style.width=(100*left/limit)+'%';$('fill').style.background=left<5?'#e8a177':'#acd6ba';},80);
+$('offerBanner').hidden=!s.can_answer_draw;if(s.can_answer_draw){const who=s.draw_offer.toLowerCase();$('offerText').textContent=s.draw_offer+(s.player_types[who]==='llm'?' ('+s.config[who]+')':'')+' offers a draw. Making a move declines it.';}
+$('offerRow').hidden=!s.can_offer_draw||s.can_answer_draw;$('controls').hidden=!(running&&humans>0);$('takeback').hidden=!s.takebacks_allowed;$('takeback').disabled=!s.can_takeback;$('resign').hidden=!s.resign_side;if(s.resign_side)$('resign').textContent='Resign as '+s.resign_side;
+$('stop').hidden=!running;$('resultBox').hidden=running||!s.id;if(!running&&s.id){say('resultTitle',s.result==='*'?cap(s.status):(s.result==='1/2-1/2'?'Draw':(s.result==='1-0'?'White wins':'Black wins'))+' · '+s.result);say('resultReason',s.reason);$('rematch').disabled=$('rematchSwap').disabled=!s.can_start;}
+renderMoves(s);renderRequests(s);$('pgn').disabled=$('json').disabled=!s.id;if(s.storage_error)say('gameNotice',s.storage_error);}
+async function poll(){try{render(await(await api('/api/state')).json());}catch(e){say('status','Connection lost');say('reason',e.message+'. Is the server still running?');current=null;}setTimeout(poll,350);}
+setInterval(()=>{if(!current)return;const dt=(performance.now()-receivedAt)/1000;for(const pos of ['top','bottom']){const el=$(pos+'Card'),clock=el.querySelector('.pc-clock');if(!el.classList.contains('active')){clock.textContent='';clock.className='pc-clock';continue;}
+if(current.remaining!==null){const left=Math.max(0,current.remaining-dt);clock.textContent=fmt(left);clock.className='pc-clock'+(left<10?' low':'');}else{clock.textContent=fmt((current.turn_elapsed||0)+dt);clock.className='pc-clock up';}}},100);
 $('board').addEventListener('click',e=>{if(!current||!current.human_to_move||promo)return;const sq=squareOf(e.target);if(!sq)return;
 if(selected){const matches=current.legal_moves.filter(u=>u.slice(0,4)===selected+sq);if(matches.length===1){play(matches[0]);return;}if(matches.length>1){promo=selected+sq;$('promotion').hidden=false;$('promotion').querySelector('button').focus();return;}}
 selected=sq!==selected&&current.legal_moves.some(u=>u.startsWith(sq))?sq:null;decorate();});
 document.querySelectorAll('#promotion [data-piece]').forEach(b=>b.onclick=()=>{if(promo)play(promo+b.dataset.piece);});
-$('promoCancel').onclick=clearSelection;
-$('takeback').onclick=()=>act('/api/takeback',{});
-$('acceptDraw').onclick=()=>act('/api/draw',{action:'accept'});
-$('declineDraw').onclick=()=>act('/api/draw',{action:'decline'});
-$('moveForm').onsubmit=e=>{e.preventDefault();play($('typed').value);};
-for(const side of ['white','black'])$(side+'_player').onchange=()=>{syncPlayers();if(current)render(current);};
-$('connection').onsubmit=async e=>{e.preventDefault();notice='';$('connect').disabled=true;try{await api('/api/key',{key:$('api_key').value});$('api_key').value='';render(await(await api('/api/state')).json());}catch(e){notice=e.message;}};
-$('setup').onsubmit=async e=>{e.preventDefault();notice='';$('start').disabled=true;const body={takebacks:$('takebacks').checked};for(const k of FIELDS)body[k]=$(k).value;try{await api('/api/start',body);await refresh();}catch(e){notice=e.message;}};
-$('stop').onclick=async()=>{try{await api('/api/stop',{});}catch(e){notice=e.message;}};
-$('resign').onclick=async()=>{if(!current||!current.resign_side||!confirm('Resign as '+current.resign_side+'?'))return;try{await api('/api/resign',{});await refresh();}catch(e){notice=e.message;}};
-for(const ext of ['pgn','json'])$(ext).onclick=async()=>{try{const r=await api('/api/export/'+ext);const url=URL.createObjectURL(await r.blob());const a=document.createElement('a');a.href=url;a.download=(current.id||'chess')+'.'+ext;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){notice=e.message;}};
-poll();</script></html>'''
+$('promoCancel').onclick=clearSelection;$('moveForm').onsubmit=e=>{e.preventDefault();play($('typed').value);};
+$('takeback').onclick=()=>act('/api/takeback',{});$('acceptDraw').onclick=()=>act('/api/draw',{action:'accept'});$('declineDraw').onclick=()=>act('/api/draw',{action:'decline'});
+$('resign').onclick=()=>{if(current&&current.resign_side&&confirm('Resign as '+current.resign_side+'?'))act('/api/resign',{});};
+$('stop').onclick=async()=>{try{await api('/api/stop',{});await refresh();}catch(e){say('gameNotice',e.message);}};
+document.querySelectorAll('input[type=radio]').forEach(r=>r.onchange=syncSetup);for(const side of SIDES)$(side).oninput=()=>modelHint(side);$('start_fen').oninput=()=>{$('fenNote').hidden=!$('start_fen').value.trim();};
+document.querySelectorAll('[data-preset]').forEach(b=>b.onclick=()=>{const p=PRESETS[b.dataset.preset];setPlayer('white',p[0]);setPlayer('black',p[1]);syncSetup();});
+$('swapBtn').onclick=()=>{const w=[player('white'),$('white').value,$('white_reasoning').value];setPlayer('white',player('black'));$('white').value=$('black').value;$('white_reasoning').value=$('black_reasoning').value;setPlayer('black',w[0]);$('black').value=w[1];$('black_reasoning').value=w[2];syncSetup();};
+$('setup').onsubmit=e=>{e.preventDefault();startGame(setupBody(),'setupNotice');};$('anywayBtn').onclick=()=>{if(pendingBody)startGame(pendingBody,'setupNotice');};
+$('rematch').onclick=()=>startGame(rematchBody(false),'gameNotice');$('rematchSwap').onclick=()=>startGame(rematchBody(true),'gameNotice');
+$('newSetup').onclick=()=>{view='setup';if(current){initForm(current);render(current);}};$('backToGame').onclick=()=>{view='game';if(current)render(current);};
+$('changeKey').onclick=()=>{keyEditing=true;keyUI();$('api_key').focus();};
+$('keyForm').onsubmit=async e=>{e.preventDefault();say('keyNotice','');try{await api('/api/key',{key:$('api_key').value});$('api_key').value='';keyEditing=false;await refresh();}catch(err){say('keyNotice',err.message);}};
+for(const ext of ['pgn','json'])$(ext).onclick=async()=>{try{const r=await api('/api/export/'+ext);const url=URL.createObjectURL(await r.blob());const a=document.createElement('a');a.href=url;a.download=(current.id||'chess')+'.'+ext;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){say('gameNotice',e.message);}};
+loadCatalog();poll();</script></html>'''
 
 
 def make_handler(arena, token):
