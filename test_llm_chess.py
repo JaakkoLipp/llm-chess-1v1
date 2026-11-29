@@ -13,6 +13,7 @@ import time
 import unittest
 
 import chess
+import chess.engine
 
 import llm_chess
 from llm_chess import Arena, build_prompt, parse_move, response_reply
@@ -22,7 +23,7 @@ class ScriptedProvider:
     """Provider that replies in order, one reply per request.
 
     A str reply is a UCI move ({"move": ...}); a dict reply is sent as its JSON
-    (its optional '__usage' becomes the response usage); an exception is raised.
+    (optional '__usage' / '__reasoning' become the response usage / reasoning); an exception is raised.
     Records the situation and feedback each request saw.
     """
 
@@ -46,7 +47,12 @@ class ScriptedProvider:
             raise reply
         payload = dict(reply) if isinstance(reply, dict) else {'move': reply}
         usage = payload.pop('__usage', {})
-        return {'content': json.dumps(payload), 'usage': usage, 'model': 'test/scripted'}
+        reasoning = payload.pop('__reasoning', None)
+        result = {'content': json.dumps(payload), 'usage': usage, 'model': 'test/scripted'}
+        if reasoning:
+            control.progress(reasoning, '')
+            result['reasoning'] = reasoning
+        return result
 
 
 def wait_for(predicate, timeout=5.0, message='condition not met'):
@@ -1052,6 +1058,266 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(llm_chess.leaderboard(self.library.summaries())[0]['invalid_rate'], 50.0)
 
 
+class FakeOpenRouter:
+    """Local stand-in for openrouter.ai: replies to one POST with a status and body chunks."""
+
+    def __init__(self, test, status=200, chunks=(), headers=None):
+        self.status, self.chunks, self.headers, self.requests = status, list(chunks), headers or {}, []
+        outer = self
+
+        class Handler(llm_chess.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                outer.requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+                self.send_response(outer.status)
+                self.send_header('Content-Type', 'text/event-stream' if outer.status == 200 else 'application/json')
+                for key, value in outer.headers.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                for chunk in outer.chunks:
+                    self.wfile.write(chunk.encode())
+                    self.wfile.flush()
+
+        self.server = llm_chess.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': .05}, daemon=True).start()
+        test.addCleanup(self.server.server_close)
+        test.addCleanup(self.server.shutdown)
+        port = self.server.server_port
+        original = llm_chess.openrouter_connection
+        llm_chess.openrouter_connection = lambda timeout: http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+        test.addCleanup(setattr, llm_chess, 'openrouter_connection', original)
+        os.environ['OPENROUTER_API_KEY'] = 'sk-or-test'
+
+
+def sse(*events):
+    return [': OPENROUTER PROCESSING\n\n'] + [f'data: {json.dumps(e) if not isinstance(e, str) else e}\n\n' for e in events]
+
+
+class ReasoningTests(ArenaTestCase):
+    CONFIG = {'white': 'm/x', 'black': 'm/y', 'max_tokens': 100, 'stream_reasoning': True}
+
+    def call_openrouter(self, config=None):
+        control = llm_chess.RequestControl()
+        seen = []
+        control.on_progress = lambda reasoning, content: seen.append(reasoning)
+        result = llm_chess.openrouter(config or self.CONFIG, chess.Board(), [], '', 5, control, {})
+        return result, seen
+
+    def test_reasoning_from_message(self):
+        raw = json.dumps({'choices': [{'message': {'content': '{"move":"e2e4"}', 'reasoning': 'Center first.'},
+                                       'finish_reason': 'stop'}]}).encode()
+        self.assertEqual(llm_chess.openrouter_result(200, raw, None, 'm')['reasoning'], 'Center first.')
+        details = [{'type': 'reasoning.summary', 'summary': 'Summary.'}, {'type': 'reasoning.encrypted', 'data': 'xx'},
+                   {'type': 'reasoning.text', 'text': 'Detail.'}]
+        raw = json.dumps({'choices': [{'message': {'content': 'x', 'reasoning_details': details}}]}).encode()
+        self.assertEqual(llm_chess.openrouter_result(200, raw, None, 'm')['reasoning'], 'Summary.\n\nDetail.')
+        raw = json.dumps({'choices': [{'message': {'content': 'x'}}]}).encode()
+        self.assertEqual(llm_chess.openrouter_result(200, raw, None, 'm')['reasoning'], '')
+        long = 'a' * 30000 + 'END'
+        raw = json.dumps({'choices': [{'message': {'content': 'x', 'reasoning': long}}]}).encode()
+        kept = llm_chess.openrouter_result(200, raw, None, 'm')['reasoning']
+        self.assertTrue(kept.endswith('END') and len(kept) <= 20002)
+
+    def test_stream_collects_content_reasoning_and_usage(self):
+        server = FakeOpenRouter(self, chunks=sse(
+            {'id': 'gen-1', 'model': 'm/x', 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': '', 'reasoning': 'Think '}}]},
+            {'choices': [{'delta': {'reasoning': 'hard.'}}]},
+            {'choices': [{'delta': {'content': '{"move":'}}]},
+            {'choices': [{'delta': {'content': '"e2e4"}'}, 'finish_reason': 'stop'}]},
+            {'choices': [{'delta': {'content': ''}, 'finish_reason': 'stop'}],
+             'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'cost': 0.001}},
+            '[DONE]'))
+        result, seen = self.call_openrouter()
+        self.assertEqual((result['content'], result['reasoning']), ('{"move":"e2e4"}', 'Think hard.'))
+        self.assertEqual((result['usage']['cost'], result['finish_reason'], result['id']), (0.001, 'stop', 'gen-1'))
+        self.assertEqual(seen[-1], 'Think hard.')
+        self.assertIs(server.requests[0]['stream'], True)
+
+    def test_stream_reasoning_details_and_missing_done(self):
+        FakeOpenRouter(self, chunks=sse(
+            {'choices': [{'delta': {'reasoning_details': [{'type': 'reasoning.text', 'text': 'A'}]}}]},
+            {'choices': [{'delta': {'reasoning_details': [{'type': 'reasoning.text', 'text': 'B'}]}}]},
+            {'choices': [{'delta': {'content': '{"move":"d2d4"}'}, 'finish_reason': 'stop'}]}))
+        result, _ = self.call_openrouter()
+        self.assertEqual((result['content'], result['reasoning']), ('{"move":"d2d4"}', 'AB'))
+
+    def test_stream_mid_error_is_retryable(self):
+        FakeOpenRouter(self, chunks=sse(
+            {'choices': [{'delta': {'reasoning': 'hmm'}}]},
+            {'error': {'code': 502, 'message': 'Provider disconnected unexpectedly'},
+             'choices': [{'index': 0, 'delta': {'content': ''}, 'finish_reason': 'error'}]}))
+        with self.assertRaisesRegex(llm_chess.ApiError, 'Provider disconnected') as caught:
+            self.call_openrouter()
+        self.assertTrue(caught.exception.retryable)
+
+    def test_stream_http_error_uses_error_contract(self):
+        FakeOpenRouter(self, status=402, chunks=[json.dumps({'error': {'code': 402, 'message': 'no credits'}})])
+        with self.assertRaisesRegex(llm_chess.ApiError, 'credits') as caught:
+            self.call_openrouter()
+        self.assertFalse(caught.exception.retryable)
+
+    def test_non_stream_request_flag(self):
+        server = FakeOpenRouter(self, chunks=[json.dumps({'choices': [{'message': {'content': '{"move":"e2e4"}',
+                                                                                 'reasoning': 'R'}}]})])
+        result, _ = self.call_openrouter(dict(self.CONFIG, stream_reasoning=False))
+        self.assertEqual(result['reasoning'], 'R')
+        self.assertIs(server.requests[0]['stream'], False)
+
+    def test_moves_keep_reasoning_but_snapshot_strips_it(self):
+        arena = self.make_arena(ScriptedProvider([{'move': 'e2e4', '__reasoning': 'Open the center.'}]))
+        arena.start(HUMAN_BLACK)
+        self.wait_human_turn(arena, 1)
+        self.assertEqual(arena.moves[0]['reasoning'], 'Open the center.')
+        state = arena.snapshot()
+        self.assertNotIn('reasoning', state['moves'][0])
+        self.assertTrue(state['moves'][0]['has_reasoning'])
+        self.assertNotIn('reasoning', state['attempts'][0]['response'])
+        self.assertIsNone(state['thinking'])
+        self.assertEqual(arena.move_reasoning(1)['reasoning'], 'Open the center.')
+        self.assertEqual(self.saved_record(arena)['moves'][0]['reasoning'], 'Open the center.')
+        with self.assertRaisesRegex(ValueError, 'No move'):
+            arena.move_reasoning(5)
+
+    def test_thinking_is_live_during_the_turn(self):
+        release = threading.Event()
+
+        def slow(config, board, history, feedback, remaining, control, situation):
+            control.progress('Considering e4 and d4', '')
+            release.wait(3)
+            return {'content': '{"move":"e2e4"}', 'usage': {}, 'reasoning': 'Considering e4 and d4. e4.'}
+        arena = self.make_arena(slow)
+        arena.start(HUMAN_BLACK)
+        wait_for(lambda: arena.snapshot()['thinking'] is not None)
+        self.assertEqual(arena.snapshot()['thinking'], {'side': 'White', 'model': 'test/w', 'ply': 1,
+                                                        'text': 'Considering e4 and d4'})
+        release.set()
+        self.wait_human_turn(arena, 1)
+        self.assertIsNone(arena.snapshot()['thinking'])
+
+    def test_demo_provider_streams_reasoning(self):
+        control = llm_chess.RequestControl()
+        seen = []
+        control.on_progress = lambda reasoning, content: seen.append(reasoning)
+        result = llm_chess.demo_provider({}, chess.Board(), [], '', 5, control, {})
+        self.assertTrue(result['reasoning'])
+        self.assertGreaterEqual(len(seen), 2)
+
+    def test_stream_setting_validated(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        with self.assertRaisesRegex(ValueError, 'stream_reasoning'):
+            arena.start(dict(HOT_SEAT, stream_reasoning='yes'))
+        arena.start(dict(HOT_SEAT, stream_reasoning=True))
+        self.assertTrue(arena.config['stream_reasoning'])
+
+
+class FakeEngine:
+    def __init__(self, score=None, fail=0, calls=None):
+        self.score = score or chess.engine.PovScore(chess.engine.Cp(120), chess.WHITE)
+        self.fail, self.calls = fail, calls if calls is not None else []
+        self.id = {'name': 'FakeFish 1'}
+
+    def analyse(self, board, limit):
+        self.calls.append(board.fen())
+        if self.fail:
+            self.fail -= 1
+            raise chess.engine.EngineTerminatedError('crashed')
+        return {'score': self.score}
+
+    def quit(self):
+        pass
+
+
+FOOLS_MATE = 'rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3'
+
+
+class EvalTests(ArenaTestCase):
+    def test_eval_from_score(self):
+        Pov = chess.engine.PovScore
+        result = llm_chess.eval_from_score(Pov(chess.engine.Cp(120), chess.WHITE).white())
+        self.assertEqual((result['cp'], result['label'], result['white_win']), (120, '+1.2', 60.9))
+        self.assertEqual(llm_chess.eval_from_score(Pov(chess.engine.Cp(-250), chess.WHITE).white())['label'], '-2.5')
+        self.assertEqual(llm_chess.eval_from_score(Pov(chess.engine.Cp(0), chess.WHITE).white())['label'], '0.0')
+        mate = llm_chess.eval_from_score(Pov(chess.engine.Mate(3), chess.WHITE).white())
+        self.assertEqual((mate['mate'], mate['label'], mate['white_win']), (3, 'M3', 100.0))
+        mated = llm_chess.eval_from_score(Pov(chess.engine.Mate(2), chess.BLACK).white())
+        self.assertEqual((mated['label'], mated['white_win']), ('-M2', 0.0))
+
+    def test_finished_positions_need_no_engine(self):
+        calls = []
+        service = llm_chess.EvalService(factory=lambda: FakeEngine(calls=calls))
+        self.assertEqual(service.evaluate(FOOLS_MATE)['label'], '0-1')
+        self.assertEqual(service.evaluate('7k/5Q2/6K1/8/8/8/8/8 b - - 0 1')['white_win'], 50.0)
+        self.assertEqual(calls, [])
+
+    def test_background_eval_and_cache(self):
+        calls = []
+        service = llm_chess.EvalService(factory=lambda: FakeEngine(calls=calls))
+        service.request(chess.STARTING_FEN)
+        wait_for(lambda: service.cached(chess.STARTING_FEN) is not None)
+        service.request(chess.STARTING_FEN)
+        self.assertEqual(service.evaluate(chess.STARTING_FEN)['label'], '+1.2')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(service.info(), {'available': True, 'name': 'FakeFish 1', 'error': None})
+
+    def test_engine_missing_or_crashing(self):
+        def missing():
+            raise FileNotFoundError('stockfish')
+        service = llm_chess.EvalService(factory=missing)
+        self.assertIsNone(service.evaluate(chess.STARTING_FEN))
+        self.assertFalse(service.info()['available'])
+        self.assertIn('FileNotFoundError', service.info()['error'])
+        engines = iter([FakeEngine(fail=1), FakeEngine()])
+        flaky = llm_chess.EvalService(factory=lambda: next(engines))
+        self.assertEqual(flaky.evaluate(chess.STARTING_FEN)['label'], '+1.2')
+        self.assertTrue(flaky.info()['available'])
+
+    def test_arena_records_move_evals(self):
+        service = llm_chess.EvalService(factory=lambda: FakeEngine())
+        arena = Arena(self.tmp.name, ScriptedProvider([]), evaluator=service)
+        self.addCleanup(self._shutdown, arena)
+        arena.start(HOT_SEAT)
+        wait_for(lambda: arena.snapshot()['eval'] is not None, message='start position never evaluated')
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        wait_for(lambda: 'eval' in arena.moves[0], message='move eval never stored')
+        self.assertEqual(arena.moves[0]['eval'], {'cp': 120, 'mate': None})
+        wait_for(lambda: self.saved_record(arena)['moves'][0].get('eval') is not None)
+        state = arena.snapshot()
+        self.assertEqual((state['eval']['label'], state['engine']['available']), ('+1.2', True))
+        arena.takeback()
+        self.assertEqual(arena.snapshot()['eval']['label'], '+1.2', 'cached start position shown after takeback')
+
+    def test_no_engine_snapshot(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        state = arena.snapshot()
+        self.assertIsNone(state['eval'])
+        self.assertFalse(state['engine']['available'])
+
+    def test_find_stockfish(self):
+        tool = os.path.join(self.tmp.name, 'fish')
+        with open(tool, 'w') as handle:
+            handle.write('#!/bin/sh\n')
+        os.chmod(tool, 0o755)
+        self.assertEqual(llm_chess.find_stockfish(tool), tool)
+        os.environ['STOCKFISH_PATH'] = tool
+        self.addCleanup(os.environ.pop, 'STOCKFISH_PATH', None)
+        self.assertEqual(llm_chess.find_stockfish(), tool)
+        self.assertIsNone(llm_chess.find_stockfish(os.path.join(self.tmp.name, 'missing'), candidates=()))
+
+    @unittest.skipUnless(llm_chess.find_stockfish(), 'Stockfish is not installed')
+    def test_eval_real_stockfish(self):
+        service = llm_chess.EvalService(llm_chess.find_stockfish())
+        self.addCleanup(service.close)
+        start = service.evaluate(chess.STARTING_FEN)
+        self.assertIsNotNone(start['cp'])
+        self.assertLess(abs(start['cp']), 150)
+        mate = service.evaluate('r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4')
+        self.assertEqual((mate['mate'], mate['label']), (1, 'M1'))
+        self.assertTrue(service.info()['name'].startswith('Stockfish'))
+
+
 class HttpTests(ArenaTestCase):
     def setUp(self):
         super().setUp()
@@ -1154,6 +1420,24 @@ class HttpTests(ArenaTestCase):
         status, data = self.call('POST', '/api/resume', {'id': game_id})
         self.assertEqual(status, 400)
         self.assertIn('Only stopped or interrupted', json.loads(data)['error'])
+
+    def test_http_reasoning_and_eval_endpoints(self):
+        self.arena.provider = ScriptedProvider([{'move': 'e7e5', '__reasoning': 'Mirror.'}])
+        self.call('POST', '/api/start', HUMAN_WHITE)
+        wait_for(lambda: self.arena.snapshot()['human_to_move'])
+        self.call('POST', '/api/move', {'move': 'e4'})
+        wait_for(lambda: len(self.arena.moves) == 2)
+        status, data = self.call('GET', '/api/reasoning?ply=2')
+        self.assertEqual((status, json.loads(data)['reasoning']), (200, 'Mirror.'))
+        self.assertEqual(json.loads(self.call('GET', '/api/reasoning?ply=1')[1])['reasoning'], '')
+        self.assertEqual(self.call('GET', '/api/reasoning?ply=9')[0], 400)
+        fen = chess.STARTING_FEN.replace(' ', '%20')
+        payload = json.loads(self.call('GET', '/api/eval?fen=' + fen)[1])
+        self.assertEqual((payload['eval'], payload['engine']['available']), (None, False))
+        self.arena.evaluator = llm_chess.EvalService(factory=lambda: FakeEngine())
+        payload = json.loads(self.call('GET', '/api/eval?fen=' + fen)[1])
+        self.assertEqual(payload['eval']['label'], '+1.2')
+        self.assertEqual(self.call('GET', '/api/eval?fen=nonsense')[0], 400)
 
     def test_http_models_demo(self):
         self.arena.demo = True

@@ -32,6 +32,7 @@ the remote provider may still finish/bill an already submitted request.
 """
 
 import argparse
+from collections import OrderedDict
 import copy
 from datetime import datetime, timezone
 import difflib
@@ -45,6 +46,7 @@ import queue
 import random
 import re
 import secrets
+import shutil
 import threading
 import time
 from urllib.parse import parse_qs, urlparse
@@ -52,6 +54,7 @@ import webbrowser
 
 try:
     import chess
+    import chess.engine
     import chess.pgn
     import chess.svg
 except ImportError:
@@ -84,6 +87,9 @@ class TurnAbandoned(Exception):
 APP_VERSION = '1.5.0'
 REASONING_EFFORTS = ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 PROMPT_STYLES = ('classic', 'rich')
+REASONING_LIMIT = 20_000  # characters of reasoning kept per reply
+THINKING_TAIL = 12_000    # characters of live reasoning sent with each poll
+ENGINE_CANDIDATES = ('/usr/games/stockfish', '/opt/homebrew/bin/stockfish', '/usr/local/bin/stockfish')
 GAME_ID_RE = re.compile(r'\d{8}T\d{6}Z-[0-9a-f]{6}')
 ATTEMPT_KINDS = ('ok', 'invalid', 'api', 'timeout', 'discarded')
 WHITE_SCORE = {'1-0': 1.0, '0-1': 0.0, '1/2-1/2': 0.5}
@@ -127,6 +133,11 @@ class RequestControl:
         self.event = threading.Event()
         self.connection = None
         self.lock = threading.Lock()
+        self.on_progress = None  # callable(reasoning_so_far, content_so_far) for live display
+
+    def progress(self, reasoning, content):
+        if self.on_progress is not None and not self.event.is_set():
+            self.on_progress(reasoning, content)
 
     def attach(self, connection):
         with self.lock:
@@ -221,6 +232,28 @@ def parse_retry_after(value):
     return min(60.0, seconds) if math.isfinite(seconds) and seconds >= 0 else None
 
 
+def reasoning_text(holder, joiner):
+    """Readable reasoning from a message or delta: the `reasoning` string, else readable
+    `reasoning_details` items (text/summary; encrypted items are skipped)."""
+    if not isinstance(holder, dict):
+        return ''
+    if isinstance(holder.get('reasoning'), str) and holder['reasoning']:
+        return holder['reasoning']
+    parts = []
+    for item in holder.get('reasoning_details') or []:
+        if isinstance(item, dict):
+            text = item.get('text') if item.get('type') == 'reasoning.text' else (
+                item.get('summary') if item.get('type') == 'reasoning.summary' else None)
+            if isinstance(text, str) and text:
+                parts.append(text)
+    return joiner.join(parts)
+
+
+def clip_reasoning(text):
+    """Keep the end of very long reasoning: that is where the model decides."""
+    return text if len(text) <= REASONING_LIMIT else '… ' + text[-REASONING_LIMIT:]
+
+
 def openrouter_result(status, raw, retry_after, model):
     """Map an OpenRouter HTTP response to a provider result, or raise ApiError."""
     if status != 200:
@@ -241,11 +274,66 @@ def openrouter_result(status, raw, retry_after, model):
             detail = redact_detail(choice['error'])
             raise ApiError('The model failed mid-generation' + (': ' + detail if detail else '.'), True)
         content = choice['message']['content']
+        reasoning = reasoning_text(choice['message'], '\n\n')
     except (KeyError, IndexError, TypeError, AttributeError):
         raise ApiError('OpenRouter returned no completion.', True)
-    return {'content': content or '', 'usage': data.get('usage') or {},
+    return {'content': content or '', 'reasoning': clip_reasoning(reasoning), 'usage': data.get('usage') or {},
             'finish_reason': choice.get('finish_reason'),
             'model': data.get('model', model), 'id': data.get('id')}
+
+
+def openrouter_connection(timeout):
+    return http.client.HTTPSConnection('openrouter.ai', timeout=timeout)
+
+
+def read_stream(response, control, model):
+    """Collect an OpenRouter SSE stream (stream: true) into a provider result.
+
+    Ignores `:` keep-alive comments, stops at `data: [DONE]`, raises a retryable ApiError
+    for a mid-stream error, and reports live reasoning through control.progress().
+    """
+    content, reasoning = [], []
+    usage, finish, gen_id, served = {}, None, None, model
+    received, last_report = 0, 0.0
+    while True:
+        line = response.readline(1_000_001)
+        if not line:
+            break
+        received += len(line)
+        if received > 4_000_000:
+            raise ApiError('Provider stream exceeded 4 MB.')
+        line = line.strip()
+        if not line.startswith(b'data:'):
+            continue  # blank separators and ": OPENROUTER PROCESSING" comments
+        data = line[5:].strip()
+        if data == b'[DONE]':
+            break
+        chunk = json.loads(data)
+        if chunk.get('error'):
+            detail = redact_detail(chunk['error'])
+            raise ApiError('The model failed mid-generation' + (': ' + detail if detail else '.'), True)
+        usage = chunk.get('usage') or usage
+        gen_id, served = chunk.get('id') or gen_id, chunk.get('model') or served
+        for choice in chunk.get('choices') or []:
+            if not isinstance(choice, dict):
+                continue
+            if choice.get('error'):
+                detail = redact_detail(choice['error'])
+                raise ApiError('The model failed mid-generation' + (': ' + detail if detail else '.'), True)
+            delta = choice.get('delta') or {}
+            if isinstance(delta.get('content'), str):
+                content.append(delta['content'])
+            piece = reasoning_text(delta, '')
+            if piece:
+                reasoning.append(piece)
+            finish = choice.get('finish_reason') or finish
+        if reasoning and time.monotonic() - last_report >= .2:
+            last_report = time.monotonic()
+            control.progress(''.join(reasoning), ''.join(content))
+    if reasoning:
+        control.progress(''.join(reasoning), ''.join(content))
+    return {'content': ''.join(content), 'reasoning': clip_reasoning(''.join(reasoning)), 'usage': usage,
+            'finish_reason': finish, 'model': served, 'id': gen_id}
 
 
 def openrouter(config, board, history, feedback, remaining, control, situation):
@@ -254,12 +342,12 @@ def openrouter(config, board, history, feedback, remaining, control, situation):
         'model': config['white'] if board.turn else config['black'],
         'messages': [{'role': 'user', 'content': prompt}],
         'max_tokens': config['max_tokens'],
-        'stream': False,
+        'stream': bool(config.get('stream_reasoning')),
     }
     effort = config.get('white_reasoning' if board.turn else 'black_reasoning', 'default')
     if effort != 'default':
         payload['reasoning'] = {'effort': effort}
-    connection = http.client.HTTPSConnection('openrouter.ai', timeout=max(.05, remaining))
+    connection = openrouter_connection(max(.05, remaining))
     control.attach(connection)
     try:
         connection.request('POST', '/api/v1/chat/completions', json.dumps(payload), {
@@ -268,6 +356,8 @@ def openrouter(config, board, history, feedback, remaining, control, situation):
             'X-Title': 'Local LLM Chess',
         })
         response = connection.getresponse()
+        if payload['stream'] and response.status == 200:
+            return read_stream(response, control, payload['model'])
         raw = response.read(2_000_001)
         if len(raw) > 2_000_000:
             raise ApiError('Provider response exceeded 2 MB.')
@@ -280,13 +370,23 @@ def openrouter(config, board, history, feedback, remaining, control, situation):
 
 
 def demo_provider(config, board, history, feedback, remaining, control, situation):
-    if control.event.wait(1.2):
-        raise Cancelled()
+    """Random legal mover that 'thinks out loud', so the reasoning view can be tried without a key."""
+    moves = list(board.legal_moves)
+    candidates = random.sample(moves, min(3, len(moves)))
+    lines = [f'{"White" if board.turn else "Black"} to move; {len(moves)} legal moves.',
+             'Candidates: ' + ', '.join(board.san(m) for m in candidates) + '.',
+             'I am a demo mover, so I will simply pick one at random.']
+    thought = ''
+    for line in lines:
+        if control.event.wait(.4):
+            raise Cancelled()
+        thought += line + '\n'
+        control.progress(thought, '')
     if situation.get('draw_offered') and random.random() < .5:
         reply = {'draw': 'accept'}
     else:
-        reply = {'move': random.choice(list(board.legal_moves)).uci()}
-    return {'content': json.dumps(reply), 'usage': {}, 'model': 'demo/random-legal'}
+        reply = {'move': random.choice(candidates).uci()}
+    return {'content': json.dumps(reply), 'reasoning': thought.strip(), 'usage': {}, 'model': 'demo/random-legal'}
 
 
 def parse_move(content, board):
@@ -623,6 +723,144 @@ def leaderboard(summaries):
     return sorted(table, key=lambda p: (p['elo'] is None, -(p['elo'] or 0), -p['rated'], p['key']))
 
 
+def find_stockfish(explicit=None, candidates=ENGINE_CANDIDATES):
+    """First executable Stockfish: --stockfish, $STOCKFISH_PATH, PATH, then common install folders."""
+    if explicit:
+        candidates = ()
+        options = (explicit,)
+    else:
+        options = (os.environ.get('STOCKFISH_PATH'), shutil.which('stockfish'), *candidates)
+    for path in options:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def eval_from_score(score):
+    """{cp, mate, white_win, label} from a White-POV chess.engine score (lichess win-chance curve)."""
+    mate = score.mate()
+    if mate is not None:
+        winning = mate > 0 or (mate == 0 and score > chess.engine.Cp(0))
+        return {'cp': None, 'mate': mate, 'white_win': 100.0 if winning else 0.0,
+                'label': ('M' if winning else '-M') + str(abs(mate))}
+    cp = score.score()
+    white_win = 50 + 50 * (2 / (1 + math.exp(-0.00368208 * cp)) - 1)
+    return {'cp': cp, 'mate': None, 'white_win': round(white_win, 1),
+            'label': '0.0' if cp == 0 else f'{cp / 100:+.1f}'}
+
+
+def finished_eval(board):
+    """Evaluation of a finished position without asking the engine."""
+    outcome = board.outcome(claim_draw=False)
+    if outcome is None:
+        return None
+    if outcome.winner is None:
+        return {'cp': 0, 'mate': None, 'white_win': 50.0, 'label': '½-½'}
+    return {'cp': None, 'mate': 0, 'white_win': 100.0 if outcome.winner else 0.0, 'label': outcome.result()}
+
+
+class EvalService:
+    """One Stockfish process: background evaluation of the latest position plus on-demand lookups."""
+    THINK_SECONDS, CACHE_SIZE = .3, 5000
+
+    def __init__(self, path=None, factory=None, think=THINK_SECONDS):
+        self.factory = factory or (lambda: chess.engine.SimpleEngine.popen_uci(path))
+        self.think = think
+        self.engine = self.name = self.error = None
+        self.engine_lock = threading.Lock()
+        self.cache, self.cache_lock = OrderedDict(), threading.Lock()
+        self.wake = threading.Condition()
+        self.wanted = self.thread = None
+        self.listener = None  # callable(fen, result) after a background evaluation
+
+    def info(self):
+        return {'available': self.error is None, 'name': self.name, 'error': self.error}
+
+    def cached(self, fen):
+        with self.cache_lock:
+            return self.cache.get(fen)
+
+    def request(self, fen):
+        """Evaluate fen in the background (latest request wins); never blocks on the engine."""
+        if self.error or self.cached(fen):
+            return
+        with self.wake:
+            self.wanted = fen
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._loop, daemon=True)
+                self.thread.start()
+            self.wake.notify()
+
+    def _loop(self):
+        while True:
+            with self.wake:
+                while self.wanted is None:
+                    self.wake.wait()
+                fen, self.wanted = self.wanted, None
+            result = self.evaluate(fen)
+            listener = self.listener
+            if result and listener:
+                listener(fen, result)
+
+    def evaluate(self, fen):
+        """Cached or fresh evaluation; None if the position or the engine is unusable."""
+        hit = self.cached(fen)
+        if hit:
+            return hit
+        try:
+            board = chess.Board(fen)
+        except ValueError:
+            return None
+        result = finished_eval(board)
+        if result is None:
+            if self.error:
+                return None
+            with self.engine_lock:
+                result = self._analyse(board)
+            if result is None:
+                return None
+        with self.cache_lock:
+            self.cache[fen] = result
+            while len(self.cache) > self.CACHE_SIZE:
+                self.cache.popitem(last=False)
+        return result
+
+    def _analyse(self, board):
+        for attempt in (1, 2):  # one restart after a crash, then give up
+            try:
+                if self.engine is None:
+                    self.engine = self.factory()
+                    configure = getattr(self.engine, 'configure', None)
+                    if configure:
+                        try:
+                            configure({'Threads': 1, 'Hash': 64})
+                        except (chess.engine.EngineError, AttributeError, TypeError):
+                            pass
+                    self.name = (getattr(self.engine, 'id', None) or {}).get('name') or 'UCI engine'
+                info = self.engine.analyse(board, chess.engine.Limit(time=self.think))
+                return eval_from_score(info['score'].white())
+            except KeyError:
+                return None
+            except (chess.engine.EngineError, chess.engine.EngineTerminatedError, OSError, ValueError) as exc:
+                self._close_engine()
+                if attempt == 2 or isinstance(exc, (FileNotFoundError, PermissionError)):
+                    self.error = f'Stockfish unavailable ({type(exc).__name__}).'
+                    return None
+        return None
+
+    def _close_engine(self):
+        engine, self.engine = self.engine, None
+        if engine is not None:
+            try:
+                engine.quit()
+            except Exception:  # already dead
+                pass
+
+    def close(self):
+        with self.engine_lock:
+            self._close_engine()
+
+
 def json_objects(content):
     """JSON objects in a reply: the whole text, or objects embedded in prose/fences."""
     if not isinstance(content, str):
@@ -674,12 +912,16 @@ def response_reply(response, board, situation):
 
 
 class Arena:
-    def __init__(self, directory, provider=openrouter, demo=False, catalog=None):
+    def __init__(self, directory, provider=openrouter, demo=False, catalog=None, evaluator=None):
         self.directory = Path(directory)
         self.provider = provider
         self.demo = demo
         self.catalog = catalog or ModelCatalog()
         self.library = GameLibrary(self.directory)
+        self.evaluator = evaluator
+        if evaluator is not None:
+            evaluator.listener = self._on_eval
+        self.thinking = None  # live reasoning of the LLM to move: {side, model, ply, text}
         self.lock = threading.RLock()
         # Wakes the worker while it waits for a human move, resignation or stop.
         self.turn_changed = threading.Condition(self.lock)
@@ -782,6 +1024,15 @@ class Arena:
             if not math.isfinite(value) or not low <= value <= high or not value.is_integer():
                 raise ValueError(f'{key} must be an integer from {low} to {high}.')
             config[key] = int(value)
+        stream = values.get('stream_reasoning', False)
+        if not isinstance(stream, bool):
+            raise ValueError('Invalid stream_reasoning setting; use true or false.')
+        config['stream_reasoning'] = stream
+        event = values.get('event')
+        if event is not None:
+            if not isinstance(event, str) or len(event) > 120 or any(ord(c) < 32 for c in event):
+                raise ValueError('Invalid event name.')
+            config['event'] = event
         takebacks = values.get('takebacks', True)
         if not isinstance(takebacks, bool):
             raise ValueError('Invalid takebacks setting; use true or false.')
@@ -814,7 +1065,9 @@ class Arena:
         self.position_serial += 1
         self.turn_cancel = threading.Event()
         self.draw_offer = None
+        self.thinking = None
         self.stop_event = threading.Event()
+        self._evaluate_position()
         self._save()
         if self.storage_error:
             self.status, self.reason = 'interrupted', 'Cannot save game files.'
@@ -910,7 +1163,37 @@ class Arena:
                 return len(self.moves) - index, humans[0]
         return 0, 'Nothing to take back yet: you have not moved.'
 
-    def _commit_move(self, move, side, player, model, seconds, offer_draw=False, usage=None):
+    def _evaluate_position(self):
+        if self.evaluator is not None:
+            self.evaluator.request(self.board.fen())
+
+    def _on_eval(self, fen, result):
+        """Store a finished background evaluation on the move that produced the position."""
+        with self.lock:
+            for move in reversed(self.moves[-6:]):
+                if move.get('fen') == fen and 'eval' not in move:
+                    move['eval'] = {'cp': result['cp'], 'mate': result['mate']}
+                    self._save()
+                    break
+
+    def _progress_callback(self, serial, side, model):
+        def report(reasoning, content):
+            with self.lock:
+                if self.position_serial == serial and self.status == 'running' and reasoning:
+                    self.thinking = {'side': side, 'model': model, 'ply': len(self.moves) + 1,
+                                     'text': reasoning[-THINKING_TAIL:]}
+        return report
+
+    def move_reasoning(self, ply):
+        """Full reasoning text for move `ply` (1-based) of the current game."""
+        with self.lock:
+            if not isinstance(ply, int) or not 1 <= ply <= len(self.moves):
+                raise ValueError('No move with that number.')
+            move = self.moves[ply - 1]
+            return {'ply': ply, 'side': move['side'], 'model': move.get('model'), 'san': move['san'],
+                    'reasoning': move.get('reasoning', '')}
+
+    def _commit_move(self, move, side, player, model, seconds, offer_draw=False, usage=None, reasoning=None):
         """Push a move with its log entry (caller holds the lock). Returns its SAN."""
         san = self.board.san(move)
         self.board.push(move)
@@ -920,7 +1203,11 @@ class Arena:
             entry['usage'] = usage
         if offer_draw:
             entry['offer_draw'] = True
+        if reasoning:
+            entry['reasoning'] = reasoning
         self.moves.append(entry)
+        self.thinking = None
+        self._evaluate_position()
         self.position_serial += 1
         self.draw_offer = {'by': side, 'serial': self.position_serial} if offer_draw else None
         self.turn_started = time.monotonic()
@@ -973,6 +1260,8 @@ class Arena:
             self.deadline, self.turn_limit = None, None
             self.turn_started = time.monotonic()
             self.reason = f"{side} took back {' '.join(m['san'] for m in undone)}"
+            self.thinking = None
+            self._evaluate_position()
             self._save()
             self.turn_changed.notify_all()
             if reopen:
@@ -1038,6 +1327,7 @@ class Arena:
 
     def _finish(self, status, result, reason, kind):
         self.status, self.result, self.reason, self.end_kind = status, result, reason, kind
+        self.thinking = None
         self.deadline, self.turn_limit = None, None
         self._save()
 
@@ -1048,7 +1338,7 @@ class Arena:
         else:
             self._finish('finished', '1-0' if winner else '0-1', reason, kind)
 
-    def _request(self, board, history, feedback, deadline, situation, cancel):
+    def _request(self, board, history, feedback, deadline, situation, cancel, progress=None):
         if self.stop_event.is_set():
             raise Cancelled()
         if cancel.is_set():
@@ -1057,6 +1347,7 @@ class Arena:
             raise TimeoutError()
         result_queue = queue.Queue(maxsize=1)
         control = RequestControl()
+        control.on_progress = progress
 
         def call():
             try:
@@ -1132,6 +1423,8 @@ class Arena:
                              'draw_offered': self._pending_offer() == other}
                 serial = self.position_serial
                 cancel = self.turn_cancel = threading.Event()
+                progress = self._progress_callback(serial, side, model)
+                self.thinking = None
                 started = time.monotonic()
                 deadline = started + self.config['turn_seconds']
                 self.deadline, self.turn_limit = deadline, self.config['turn_seconds']
@@ -1143,7 +1436,7 @@ class Arena:
                 api_failure, api_retryable, retry_after = False, False, None
                 attempt_started = time.monotonic()
                 try:
-                    response = self._request(board, history, feedback, deadline, situation, cancel)
+                    response = self._request(board, history, feedback, deadline, situation, cancel, progress)
                     move, accepted, offered = response_reply(response, board, situation)
                 except Cancelled:
                     return
@@ -1183,7 +1476,8 @@ class Arena:
                         self._finish('finished', '1/2-1/2', f'Draw by agreement ({side} accepted)', 'agreement')
                         return
                     if move is not None:
-                        self._commit_move(move, side, 'llm', model, elapsed, offered, response.get('usage', {}))
+                        self._commit_move(move, side, 'llm', model, elapsed, offered, response.get('usage', {}),
+                                          response.get('reasoning'))
                         break
                     # Only transport/provider errors are API failures; malformed moves are forfeits.
                     is_api = api_failure
@@ -1205,7 +1499,7 @@ class Arena:
         game = chess.pgn.Game()
         if self.config.get('start_fen'):
             game.setup(chess.Board(self.config['start_fen']))
-        game.headers.update({'Event': 'Local LLM Chess' + (' (demo)' if self.demo else ''),
+        game.headers.update({'Event': self.config.get('event') or ('Local LLM Chess' + (' (demo)' if self.demo else '')),
                              'Site': 'Local', 'Date': datetime.now().strftime('%Y.%m.%d'),
                              'White': self.config.get('white', '?'), 'Black': self.config.get('black', '?'),
                              'Result': self.result})
@@ -1280,7 +1574,17 @@ class Arena:
                           'key_ready': self.demo or bool(os.environ.get('OPENROUTER_API_KEY', '').strip()),
                           'storage_error': self.storage_error,
                           'can_resume': self.status in ('interrupted', 'stopped') and self.game_id is not None,
-                          'svg': render_board(self.board, last, orientation)})
+                          'svg': render_board(self.board, last, orientation),
+                          'thinking': dict(self.thinking) if self.thinking else None,
+                          'eval': self.evaluator.cached(self.board.fen()) if self.evaluator else None,
+                          'engine': self.evaluator.info() if self.evaluator else
+                          {'available': False, 'name': None, 'error': 'Stockfish not found'}})
+            # Reasoning can be long; polls carry a flag and /api/reasoning serves the text.
+            for move in state['moves']:
+                move['has_reasoning'] = bool(move.pop('reasoning', None))
+            for attempt in state['attempts']:
+                if isinstance(attempt.get('response'), dict):
+                    attempt['response'].pop('reasoning', None)
             return state
 
 
@@ -1568,6 +1872,21 @@ def make_handler(arena, token):
                     return self.send(200, arena.library.load(path[len('/api/games/'):]))
                 if path == '/api/leaderboard':
                     return self.send(200, {'players': leaderboard(arena.library.summaries())})
+                if path == '/api/reasoning':
+                    try:
+                        ply = int(parse_qs(urlparse(self.path).query).get('ply', [''])[0])
+                    except ValueError:
+                        raise ValueError('No move with that number.') from None
+                    return self.send(200, arena.move_reasoning(ply))
+                if path == '/api/eval':
+                    fen = parse_qs(urlparse(self.path).query).get('fen', [''])[0]
+                    if len(fen) > 100:
+                        raise ValueError('Invalid position.')
+                    chess.Board(fen)
+                    evaluator = arena.evaluator
+                    return self.send(200, {'eval': evaluator.evaluate(fen) if evaluator else None,
+                                           'engine': evaluator.info() if evaluator else
+                                           {'available': False, 'name': None, 'error': 'Stockfish not found'}})
                 if path == '/api/board':
                     query = parse_qs(urlparse(self.path).query)
                     fen = query.get('fen', [''])[0]
@@ -1642,11 +1961,17 @@ def main():
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--data-dir', type=Path, default=Path.cwd() / 'chess_games')
     parser.add_argument('--no-browser', action='store_true')
+    parser.add_argument('--stockfish', metavar='PATH', help='Stockfish binary for the evaluation bar (default: auto-detect)')
+    parser.add_argument('--no-engine', action='store_true', help='Do not start Stockfish')
     args = parser.parse_args()
-    arena = Arena(args.data_dir, demo_provider if args.demo else openrouter, args.demo)
+    engine_path = None if args.no_engine else find_stockfish(args.stockfish)
+    evaluator = EvalService(engine_path) if engine_path else None
+    arena = Arena(args.data_dir, demo_provider if args.demo else openrouter, args.demo, evaluator=evaluator)
     server = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(arena, secrets.token_urlsafe(32)))
     url = f'http://127.0.0.1:{server.server_port}'
     print(f'LLM Chess v{APP_VERSION}: {url}\nSource: {Path(__file__).resolve()}\nMode: {"DEMO (random legal moves)" if args.demo else "OpenRouter"}\nLogs: {args.data_dir.resolve()}\nPress Ctrl+C to stop.')
+    print('Engine: ' + (engine_path if engine_path else 'off (--no-engine)' if args.no_engine else
+                        'Stockfish not found; install it or pass --stockfish PATH for the evaluation bar'))
     if not args.demo and not os.environ.get('OPENROUTER_API_KEY'):
         print('Enter your OpenRouter API key and both model IDs in the local browser UI.')
     if not args.no_browser:
@@ -1657,6 +1982,8 @@ def main():
         pass
     finally:
         arena.stop()
+        if evaluator:
+            evaluator.close()
         server.server_close()
 
 
