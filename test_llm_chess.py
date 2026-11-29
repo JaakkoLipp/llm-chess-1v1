@@ -88,6 +88,9 @@ class ArenaTestCase(unittest.TestCase):
         arena.stop()
         if arena.worker:
             arena.worker.join(2)
+        runner = arena.tournament.runner  # it may still save the tournament file after the game ends
+        if runner:
+            runner.join(3)
 
     def wait_finished(self, arena, timeout=5.0):
         wait_for(lambda: arena.status != 'running' and not arena.worker.is_alive(), timeout,

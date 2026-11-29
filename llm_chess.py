@@ -2309,10 +2309,11 @@ class TournamentManager:
         elif record['status'] == 'interrupted' and record.get('end_kind') == 'cap':
             game['result'], game['note'] = '1/2-1/2', 'Move cap reached; counted as a draw.'
         else:
-            if state['status'] != 'abandoned':
-                state['status'] = 'paused'
-                state['message'] = (f"{game['label']} was {record['status']}: {record['reason']} "
-                                    'Fix the cause, then press Continue to resume that game.')
+            if state['status'] == 'abandoned':
+                return  # nothing changed; abandon() already saved
+            state['status'] = 'paused'
+            state['message'] = (f"{game['label']} was {record['status']}: {record['reason']} "
+                                'Fix the cause, then press Continue to resume that game.')
             self._save()
             return
         self._decide(r, i)
