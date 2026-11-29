@@ -47,6 +47,8 @@ import random
 import re
 import secrets
 import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from urllib.parse import parse_qs, urlparse
@@ -90,6 +92,12 @@ PROMPT_STYLES = ('classic', 'rich')
 REASONING_LIMIT = 20_000  # characters of reasoning kept per reply
 THINKING_TAIL = 12_000    # characters of live reasoning sent with each poll
 ENGINE_CANDIDATES = ('/usr/games/stockfish', '/opt/homebrew/bin/stockfish', '/usr/local/bin/stockfish')
+# Model IDs with these prefixes run through the user's logged-in CLI (their subscription), not OpenRouter.
+CLI_PREFIXES = {'claude-cli/': 'claude', 'codex-cli/': 'codex'}
+CLI_NAMES = {'claude': 'Claude Code CLI (claude -p)', 'codex': 'Codex CLI (codex exec)'}
+CLI_MODELS = {'claude': ('default', 'sonnet', 'opus', 'haiku'), 'codex': ('default', 'gpt-5-codex', 'gpt-5')}
+CLI_SYSTEM_PROMPT = ('You are playing a game of chess through a program. Answer exactly as the user message asks: '
+                     'a single JSON object, with no tools and no other text.')
 GAME_ID_RE = re.compile(r'\d{8}T\d{6}Z-[0-9a-f]{6}')
 ATTEMPT_KINDS = ('ok', 'invalid', 'api', 'timeout', 'discarded')
 WHITE_SCORE = {'1-0': 1.0, '0-1': 0.0, '1/2-1/2': 0.5}
@@ -367,6 +375,210 @@ def openrouter(config, board, history, feedback, remaining, control, situation):
         raise ApiError(f'Transport/response error: {type(exc).__name__}', True) from exc
     finally:
         connection.close()
+
+
+def cli_kind(model):
+    """'claude' / 'codex' for CLI-routed model IDs, else None (OpenRouter)."""
+    for prefix, kind in CLI_PREFIXES.items():
+        if isinstance(model, str) and model.startswith(prefix):
+            return kind
+    return None
+
+
+def find_cli(name, explicit=None):
+    """A CLI on PATH (or an explicit path), also checking common user install folders."""
+    home = Path.home()
+    options = (explicit,) if explicit else (shutil.which(name), str(home / '.local' / 'bin' / name),
+                                            str(home / '.claude' / 'local' / name), f'/opt/homebrew/bin/{name}',
+                                            f'/usr/local/bin/{name}')
+    for path in options:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+class ProcessCloser:
+    """Lets RequestControl.cancel() kill a CLI subprocess like it closes an HTTP connection."""
+    def __init__(self, process):
+        self.process = process
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+
+
+def run_cli(args, prompt, control, on_event):
+    """Run a CLI with the prompt on stdin in an empty temp folder; feed each JSON stdout line to on_event.
+
+    Returns (exit code, stderr tail). Cancellation (deadline, stop, takeback) kills the process.
+    """
+    env = {key: value for key, value in os.environ.items() if key != 'OPENROUTER_API_KEY'}
+    workdir = tempfile.mkdtemp(prefix='llm-chess-')
+    if os.name == 'nt' and args[0].lower().endswith(('.cmd', '.bat')):
+        args = ['cmd', '/c'] + args
+    try:
+        process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   cwd=workdir, env=env)
+    except OSError as exc:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise ApiError(f'Could not start {Path(args[0]).name}: {type(exc).__name__}.') from exc
+    stderr = []
+    reader = threading.Thread(target=lambda: stderr.append(process.stderr.read(200_000)), daemon=True)
+    reader.start()
+    try:
+        control.attach(ProcessCloser(process))
+        try:
+            process.stdin.write(prompt.encode('utf-8'))
+            process.stdin.close()
+        except OSError:
+            pass
+        received = 0
+        for raw in process.stdout:
+            received += len(raw)
+            if received > 8_000_000:
+                raise ApiError('CLI output exceeded 8 MB.')
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue  # banners or log lines
+            if isinstance(event, dict):
+                on_event(event)
+        code = process.wait(timeout=10)
+        reader.join(2)
+        if control.event.is_set():
+            raise Cancelled()
+        tail = (stderr[0] if stderr else b'').decode('utf-8', 'replace').strip()[-400:]
+        return code, redact_detail({'message': tail})
+    finally:
+        if process.poll() is None:
+            process.kill()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def cli_failure(name, code, stderr, detail=''):
+    text = detail or stderr or 'no error text'
+    return ApiError(f'{CLI_NAMES[name]} failed (exit code {code}): {text}', False)
+
+
+def claude_cli(path, config, board, history, feedback, remaining, control, situation):
+    """One move through `claude -p` (Claude subscription login), streaming its thinking live."""
+    side = 'white' if board.turn else 'black'
+    model = config[side][len('claude-cli/'):]
+    effort = config.get(side + '_reasoning', 'default')
+    args = [path, '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+            '--tools', '', '--strict-mcp-config', '--no-session-persistence', '--system-prompt', CLI_SYSTEM_PROMPT]
+    if model and model != 'default':
+        args += ['--model', model]
+    if effort != 'default':
+        args += ['--effort', {'none': 'low', 'minimal': 'low'}.get(effort, effort)]
+    live, thinking, texts, result = [], [], [], {}
+
+    def on_event(event):
+        kind = event.get('type')
+        if kind == 'stream_event':
+            delta = (event.get('event') or {}).get('delta') or {}
+            if delta.get('type') == 'thinking_delta' and isinstance(delta.get('thinking'), str):
+                live.append(delta['thinking'])
+                control.progress(''.join(live), '')
+        elif kind == 'assistant':
+            for block in (event.get('message') or {}).get('content') or []:
+                if isinstance(block, dict) and block.get('type') == 'thinking' and isinstance(block.get('thinking'), str):
+                    thinking.append(block['thinking'])
+                elif isinstance(block, dict) and block.get('type') == 'text' and isinstance(block.get('text'), str):
+                    texts.append(block['text'])
+        elif kind == 'result':
+            result.update(event)
+
+    prompt = build_prompt(board, history, feedback, situation, config.get('prompt_style', 'classic'))
+    code, stderr = run_cli(args, prompt, control, on_event)
+    if result.get('is_error') or (code and not result):
+        detail = str(result.get('result') or '')[:400]
+        if any(word in detail.lower() for word in ('overloaded', 'timeout', '529', '500')):
+            raise ApiError(f'{CLI_NAMES["claude"]}: {detail}', True)
+        raise cli_failure('claude', code, stderr, detail)
+    usage = result.get('usage') or {}
+    tokens_in = sum(number(usage.get(k)) for k in ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'))
+    content = result.get('result') if isinstance(result.get('result'), str) else ''.join(texts)
+    return {'content': content or '', 'reasoning': clip_reasoning('\n\n'.join(thinking) or ''.join(live)),
+            'usage': {'prompt_tokens': int(tokens_in), 'completion_tokens': int(number(usage.get('output_tokens')))},
+            'finish_reason': 'stop', 'model': config[side], 'id': result.get('session_id')}
+
+
+def codex_cli(path, config, board, history, feedback, remaining, control, situation):
+    """One move through `codex exec` (ChatGPT subscription login), streaming reasoning items live."""
+    side = 'white' if board.turn else 'black'
+    model = config[side][len('codex-cli/'):]
+    effort = config.get(side + '_reasoning', 'default')
+    args = [path, 'exec', '--json', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only',
+            '-c', 'approval_policy="never"', '--color', 'never']
+    if model and model != 'default':
+        args += ['-m', model]
+    if effort != 'default':
+        args += ['-c', f'model_reasoning_effort="{"minimal" if effort == "none" else effort}"']
+    args.append('-')
+    reasoning, messages, usage, failure = {}, [], {}, []
+
+    def on_event(event):
+        kind = event.get('type', '')
+        item = event.get('item') if isinstance(event.get('item'), dict) else {}
+        if kind.startswith('item.') and item.get('type') == 'reasoning':
+            text = item.get('text') or item.get('summary')
+            if isinstance(text, str):
+                reasoning[item.get('id') or len(reasoning)] = text
+                control.progress('\n\n'.join(reasoning.values()), '')
+        elif kind == 'item.completed' and item.get('type') == 'agent_message' and isinstance(item.get('text'), str):
+            messages.append(item['text'])
+        elif kind == 'turn.completed' and isinstance(event.get('usage'), dict):
+            usage.update(event['usage'])
+        elif kind in ('turn.failed', 'error'):
+            error = event.get('error') if isinstance(event.get('error'), dict) else {}
+            failure.append(str(error.get('message') or event.get('message') or 'unknown error')[:400])
+
+    prompt = (build_prompt(board, history, feedback, situation, config.get('prompt_style', 'classic'))
+              + '\nDo not run any commands or use tools; answer from the position above.')
+    code, stderr = run_cli(args, prompt, control, on_event)
+    if failure or (code and not messages):
+        detail = failure[-1] if failure else ''
+        if any(word in detail.lower() for word in ('disconnected', 'timeout', 'overloaded')):
+            raise ApiError(f'{CLI_NAMES["codex"]}: {detail}', True)
+        raise cli_failure('codex', code, stderr, detail)
+    reasoning_tokens = number(usage.get('reasoning_output_tokens'))
+    tokens = {'prompt_tokens': int(number(usage.get('input_tokens'))),
+              'completion_tokens': int(number(usage.get('output_tokens')))}
+    if reasoning_tokens:
+        tokens['completion_tokens_details'] = {'reasoning_tokens': int(reasoning_tokens)}
+    return {'content': messages[-1] if messages else '', 'reasoning': clip_reasoning('\n\n'.join(reasoning.values())),
+            'usage': tokens, 'finish_reason': 'stop', 'model': config[side], 'id': None}
+
+
+class CliRouter:
+    """The real provider: claude-cli/* and codex-cli/* go to local CLIs, everything else to OpenRouter."""
+
+    def __init__(self, paths):
+        self.paths = dict(paths)
+
+    def available(self, kind):
+        return bool(self.paths.get(kind))
+
+    def models(self):
+        listed = []
+        for kind, names in CLI_MODELS.items():
+            if self.available(kind):
+                for name in names:
+                    listed.append({'id': f'{kind}-cli/{name}', 'name': f'{CLI_NAMES[kind]} · {name}',
+                                   'prompt_per_m': None, 'completion_per_m': None, 'context': None,
+                                   'reasoning': True, 'efforts': ['low', 'medium', 'high', 'xhigh', 'max']
+                                   if kind == 'claude' else ['minimal', 'low', 'medium', 'high', 'xhigh'],
+                                   'subscription': True})
+        return listed
+
+    def __call__(self, config, board, history, feedback, remaining, control, situation):
+        kind = cli_kind(config['white'] if board.turn else config['black'])
+        if kind == 'claude':
+            return claude_cli(self.paths['claude'], config, board, history, feedback, remaining, control, situation)
+        if kind == 'codex':
+            return codex_cli(self.paths['codex'], config, board, history, feedback, remaining, control, situation)
+        return openrouter(config, board, history, feedback, remaining, control, situation)
 
 
 def demo_provider(config, board, history, feedback, remaining, control, situation):
@@ -1043,12 +1255,18 @@ class Arena:
             raise ValueError('Invalid prompt style; use classic or rich.')
         config['prompt_style'] = style
         board, config['start_fen'] = self._start_board(values.get('start_fen'))
+        llm_models = [config[side] for side in SIDES if config[side + '_player'] == 'llm']
+        if isinstance(self.provider, CliRouter) and not self.demo:
+            for model in llm_models:
+                kind = cli_kind(model)
+                if kind and not self.provider.available(kind):
+                    raise ValueError(f'{model} needs the {CLI_NAMES[kind]} installed and logged in on this computer.')
         if not self.demo and values.get('skip_model_check') is not True:
             for side in SIDES:
-                if config[side + '_player'] == 'llm':
+                if config[side + '_player'] == 'llm' and not cli_kind(config[side]):
                     self.catalog.check(config[side], side)
-        needs_key = any(config[side + '_player'] == 'llm' for side in SIDES)
-        if (needs_key and not self.demo and self.provider is openrouter
+        needs_key = any(not cli_kind(model) for model in llm_models)
+        if (needs_key and not self.demo and (self.provider is openrouter or isinstance(self.provider, CliRouter))
                 and not os.environ.get('OPENROUTER_API_KEY', '').strip()):
             raise ValueError('LLM players need an OpenRouter API key. Add it in the New game tab.')
         return config, board
@@ -1701,12 +1919,15 @@ class TournamentManager:
             settings = {k: values[k] for k in ('turn_seconds', 'max_tokens', 'max_moves', 'prompt_style',
                                                'stream_reasoning') if k in values}
             settings.setdefault('max_moves', 150)
-            probe = dict(settings, white=participants[0]['model'], black=participants[1]['model'], skip_model_check=True)
-            config, _ = self.arena._parse_config(probe)  # same checks as a game, including the API key
+            config = None
+            for entry in participants:  # same checks as a game: API key, CLI availability, settings
+                config, _ = self.arena._parse_config(dict(settings, white=entry['model'], black_player='human',
+                                                          skip_model_check=True))
             settings = {k: config[k] for k in ('turn_seconds', 'max_tokens', 'max_moves', 'prompt_style', 'stream_reasoning')}
             if not self.arena.demo and values.get('skip_model_check') is not True:
                 for entry in participants:
-                    self.arena.catalog.check(entry['model'], f"participant {entry['seed']}")
+                    if not cli_kind(entry['model']):
+                        self.arena.catalog.check(entry['model'], f"participant {entry['seed']}")
             size = 1 << (len(participants) - 1).bit_length()
             positions = [seed if seed <= len(participants) else None for seed in bracket_positions(size)]
             rounds, matches = [], size // 2
@@ -2219,7 +2440,8 @@ def make_handler(arena, token):
                                                        'prompt_per_m': 0, 'completion_per_m': 0, 'context': None,
                                                        'reasoning': False, 'efforts': None}], 'error': None})
                 models, error = arena.catalog.get()
-                return self.send(200, {'models': models or [], 'error': error})
+                local = arena.provider.models() if isinstance(arena.provider, CliRouter) else []
+                return self.send(200, {'models': local + (models or []), 'error': error})
             with arena.lock:
                 if path == '/api/export/pgn':
                     return self.send(200, arena.pgn(), 'application/x-chess-pgn; charset=utf-8')
@@ -2281,13 +2503,17 @@ def main():
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--stockfish', metavar='PATH', help='Stockfish binary for the evaluation bar (default: auto-detect)')
     parser.add_argument('--no-engine', action='store_true', help='Do not start Stockfish')
+    parser.add_argument('--claude-cli', metavar='PATH', help='Claude Code CLI for claude-cli/* models (default: auto-detect)')
+    parser.add_argument('--codex-cli', metavar='PATH', help='Codex CLI for codex-cli/* models (default: auto-detect)')
     args = parser.parse_args()
     engine_path = None if args.no_engine else find_stockfish(args.stockfish)
     evaluator = EvalService(engine_path) if engine_path else None
-    arena = Arena(args.data_dir, demo_provider if args.demo else openrouter, args.demo, evaluator=evaluator)
+    clis = {'claude': find_cli('claude', args.claude_cli), 'codex': find_cli('codex', args.codex_cli)}
+    arena = Arena(args.data_dir, demo_provider if args.demo else CliRouter(clis), args.demo, evaluator=evaluator)
     server = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(arena, secrets.token_urlsafe(32)))
     url = f'http://127.0.0.1:{server.server_port}'
     print(f'LLM Chess v{APP_VERSION}: {url}\nSource: {Path(__file__).resolve()}\nMode: {"DEMO (random legal moves)" if args.demo else "OpenRouter"}\nLogs: {args.data_dir.resolve()}\nPress Ctrl+C to stop.')
+    print('Subscription CLIs: ' + (', '.join(f'{kind} ({path})' for kind, path in clis.items() if path) or 'none found'))
     print('Engine: ' + (engine_path if engine_path else 'off (--no-engine)' if args.no_engine else
                         'Stockfish not found; install it or pass --stockfish PATH for the evaluation bar'))
     if not args.demo and not os.environ.get('OPENROUTER_API_KEY'):

@@ -6,6 +6,7 @@ Run:  python -m unittest -v test_llm_chess
 import http.client
 import json
 import re
+import sys
 import os
 import tempfile
 import threading
@@ -1461,6 +1462,185 @@ class TournamentTests(ArenaTestCase):
         brief = arena.snapshot()['tournament']
         self.assertEqual((brief['name'], brief['status'], brief['current']), ('Cup', 'running', 'Final · Game 1'))
         arena.tournament.abandon()
+
+
+def fake_cli(directory, name, lines, exit_code=0, sleep=0.0, stderr=''):
+    """Executable stand-in for a CLI: records argv/stdin, prints JSON lines, exits."""
+    path = os.path.join(directory, name)
+    script = (f'#!{sys.executable}\n'
+              'import json, os, sys, time\n'
+              f'log = {os.path.join(directory, name + ".log")!r}\n'
+              'prompt = sys.stdin.read()\n'
+              'json.dump({"argv": sys.argv[1:], "stdin": prompt, "cwd": os.getcwd(), "pid": os.getpid(), '
+              '"key": os.environ.get("OPENROUTER_API_KEY")}, open(log, "w"))\n'
+              f'for line in {lines!r}:\n'
+              '    print(json.dumps(line) if not isinstance(line, str) else line, flush=True)\n'
+              f'    time.sleep({sleep!r})\n'
+              f'sys.stderr.write({stderr!r})\n'
+              f'sys.exit({exit_code})\n')
+    with open(path, 'w') as handle:
+        handle.write(script)
+    os.chmod(path, 0o755)
+    return path
+
+
+def cli_log(directory, name):
+    with open(os.path.join(directory, name + '.log')) as handle:
+        return json.load(handle)
+
+
+CLAUDE_STREAM = [
+    {'type': 'system', 'subtype': 'init', 'model': 'claude-sonnet'},
+    {'type': 'stream_event', 'event': {'type': 'content_block_delta', 'index': 0,
+                                       'delta': {'type': 'thinking_delta', 'thinking': 'The center '}}},
+    {'type': 'stream_event', 'event': {'type': 'content_block_delta', 'index': 0,
+                                       'delta': {'type': 'thinking_delta', 'thinking': 'matters.'}}},
+    {'type': 'assistant', 'message': {'model': 'claude-sonnet', 'content': [
+        {'type': 'thinking', 'thinking': 'The center matters.', 'signature': 'x'},
+        {'type': 'text', 'text': '{"move":"e2e4"}'}]}},
+    {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': '{"move":"e2e4"}',
+     'total_cost_usd': 0.02, 'usage': {'input_tokens': 900, 'cache_read_input_tokens': 100, 'output_tokens': 40}},
+]
+
+
+class CliProviderTests(ArenaTestCase):
+    def router(self, **paths):
+        return llm_chess.CliRouter({'claude': paths.get('claude'), 'codex': paths.get('codex')})
+
+    def call(self, router, model, effort='default', remaining=10, control=None):
+        config = {'white': model, 'black': 'm/b', 'white_reasoning': effort, 'max_tokens': 100,
+                  'prompt_style': 'rich', 'stream_reasoning': True}
+        control = control or llm_chess.RequestControl()
+        seen = []
+        control.on_progress = lambda reasoning, content: seen.append(reasoning)
+        return router(config, chess.Board(), [], '', remaining, control, {}), seen
+
+    def test_cli_kind(self):
+        self.assertEqual(llm_chess.cli_kind('claude-cli/sonnet'), 'claude')
+        self.assertEqual(llm_chess.cli_kind('codex-cli/default'), 'codex')
+        self.assertIsNone(llm_chess.cli_kind('anthropic/claude-sonnet-4.6'))
+
+    def test_claude_cli_stream(self):
+        os.environ['OPENROUTER_API_KEY'] = 'sk-or-secret'
+        tool = fake_cli(self.tmp.name, 'claude', CLAUDE_STREAM)
+        result, seen = self.call(self.router(claude=tool), 'claude-cli/sonnet', 'high')
+        self.assertEqual((result['content'], result['reasoning']), ('{"move":"e2e4"}', 'The center matters.'))
+        self.assertEqual(result['usage'], {'prompt_tokens': 1000, 'completion_tokens': 40})
+        self.assertNotIn('cost', result['usage'])
+        self.assertIn('The center matters.', seen)
+        log = cli_log(self.tmp.name, 'claude')
+        argv = log['argv']
+        self.assertEqual(argv[argv.index('--model') + 1], 'sonnet')
+        self.assertEqual(argv[argv.index('--effort') + 1], 'high')
+        self.assertEqual(argv[argv.index('--tools') + 1], '')
+        self.assertIn('-p', argv)
+        self.assertIn('--no-session-persistence', argv)
+        self.assertIn('Legal moves (UCI)', log['stdin'])
+        self.assertNotEqual(os.path.realpath(log['cwd']), os.path.realpath(os.getcwd()))
+        self.assertIsNone(log['key'], 'the OpenRouter key is not passed to CLIs')
+
+    def test_claude_cli_default_model_and_no_effort(self):
+        tool = fake_cli(self.tmp.name, 'claude', CLAUDE_STREAM)
+        self.call(self.router(claude=tool), 'claude-cli/default')
+        argv = cli_log(self.tmp.name, 'claude')['argv']
+        self.assertNotIn('--model', argv)
+        self.assertNotIn('--effort', argv)
+
+    def test_claude_cli_error_result(self):
+        tool = fake_cli(self.tmp.name, 'claude', [
+            {'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'Invalid API key · Please run /login'}],
+            exit_code=1)
+        with self.assertRaisesRegex(llm_chess.ApiError, 'login') as caught:
+            self.call(self.router(claude=tool), 'claude-cli/sonnet')
+        self.assertFalse(caught.exception.retryable)
+
+    def test_cli_crash_reports_exit_and_stderr(self):
+        tool = fake_cli(self.tmp.name, 'claude', [], exit_code=3, stderr='boom: not logged in')
+        with self.assertRaisesRegex(llm_chess.ApiError, 'exit code 3.*not logged in'):
+            self.call(self.router(claude=tool), 'claude-cli/sonnet')
+
+    def test_cli_cancel_kills_the_process(self):
+        tool = fake_cli(self.tmp.name, 'claude', ['{"type":"system"}'] * 50, sleep=1)
+        control = llm_chess.RequestControl()
+        outcome = []
+        thread = threading.Thread(target=lambda: outcome.append(self._catch(self.router(claude=tool), control)))
+        thread.start()
+        wait_for(lambda: os.path.exists(os.path.join(self.tmp.name, 'claude.log')))
+        pid = cli_log(self.tmp.name, 'claude')['pid']
+        control.cancel()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        wait_for(lambda: not self._alive(pid), 3, 'CLI process was not killed')
+
+    def _catch(self, router, control):
+        try:
+            return self.call(router, 'claude-cli/sonnet', control=control)
+        except (llm_chess.ApiError, llm_chess.Cancelled) as exc:
+            return exc
+
+    @staticmethod
+    def _alive(pid):
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        try:  # a zombie still answers kill(0); check its state
+            with open(f'/proc/{pid}/stat') as handle:
+                return handle.read().split()[2] != 'Z'
+        except OSError:
+            return True
+
+    def test_router_key_and_cli_rules(self):
+        tool = fake_cli(self.tmp.name, 'claude', CLAUDE_STREAM)
+        arena = self.make_arena(self.router(claude=tool))
+        arena.start({'white': 'claude-cli/sonnet', 'black_player': 'human'})  # no OpenRouter key needed
+        self.wait_human_turn(arena, 1)
+        self.assertEqual(arena.moves[0]['reasoning'], 'The center matters.')
+        arena.stop()
+        arena.worker.join(2)
+        with self.assertRaisesRegex(ValueError, 'Codex CLI'):
+            arena.start({'white': 'codex-cli/default', 'black_player': 'human'})
+        with self.assertRaisesRegex(ValueError, 'API key'):
+            arena.start({'white': 'openai/gpt-x', 'black_player': 'human'})
+
+    def test_codex_cli_json_events(self):
+        tool = fake_cli(self.tmp.name, 'codex', [
+            'Reading prompt from stdin...',
+            {'type': 'thread.started', 'thread_id': 't-1'}, {'type': 'turn.started'},
+            {'type': 'item.started', 'item': {'id': 'r1', 'type': 'reasoning', 'text': 'Weighing e4'}},
+            {'type': 'item.completed', 'item': {'id': 'r1', 'type': 'reasoning', 'text': 'Weighing e4 against d4.'}},
+            {'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': '{"move":"d2d4"}'}},
+            {'type': 'turn.completed', 'usage': {'input_tokens': 800, 'cached_input_tokens': 200,
+                                                 'output_tokens': 30, 'reasoning_output_tokens': 20}}])
+        result, seen = self.call(self.router(codex=tool), 'codex-cli/gpt-5-codex', 'high')
+        self.assertEqual((result['content'], result['reasoning']), ('{"move":"d2d4"}', 'Weighing e4 against d4.'))
+        self.assertEqual(result['usage'], {'prompt_tokens': 800, 'completion_tokens': 30,
+                                           'completion_tokens_details': {'reasoning_tokens': 20}})
+        self.assertIn('Weighing e4', seen)
+        argv = cli_log(self.tmp.name, 'codex')['argv']
+        self.assertEqual(argv[:1], ['exec'])
+        self.assertEqual(argv[argv.index('-m') + 1], 'gpt-5-codex')
+        self.assertIn('model_reasoning_effort="high"', argv)
+        for flag in ('--json', '--ephemeral', '--skip-git-repo-check', '-'):
+            self.assertIn(flag, argv)
+        self.assertEqual(argv[argv.index('-s') + 1], 'read-only')
+        self.assertIn('Do not run any commands', cli_log(self.tmp.name, 'codex')['stdin'])
+
+    def test_codex_cli_failure_event(self):
+        tool = fake_cli(self.tmp.name, 'codex', [
+            {'type': 'turn.failed', 'error': {'message': "You've hit your usage limit."}}], exit_code=1)
+        with self.assertRaisesRegex(llm_chess.ApiError, 'usage limit') as caught:
+            self.call(self.router(codex=tool), 'codex-cli/default')
+        self.assertFalse(caught.exception.retryable)
+        self.assertNotIn('-m', cli_log(self.tmp.name, 'codex')['argv'])
+
+    def test_cli_models_listed_in_catalog(self):
+        router = self.router(claude='/bin/true')
+        ids = [m['id'] for m in router.models()]
+        self.assertIn('claude-cli/default', ids)
+        self.assertIn('claude-cli/opus', ids)
+        self.assertFalse(any(i.startswith('codex-cli/') for i in ids))
+        self.assertTrue(all(m['subscription'] for m in router.models()))
 
 
 class HttpTests(ArenaTestCase):
