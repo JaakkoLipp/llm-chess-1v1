@@ -21,7 +21,8 @@ from llm_chess import Arena, build_prompt, parse_move, response_reply
 class ScriptedProvider:
     """Provider that replies in order, one reply per request.
 
-    A str reply is a UCI move ({"move": ...}); a dict reply is sent as its JSON.
+    A str reply is a UCI move ({"move": ...}); a dict reply is sent as its JSON
+    (its optional '__usage' becomes the response usage); an exception is raised.
     Records the situation and feedback each request saw.
     """
 
@@ -41,8 +42,11 @@ class ScriptedProvider:
             self.situations.append(dict(situation))
             self.feedback.append(feedback)
             reply = self.replies.pop(0) if self.replies else 'a1a1'
-        payload = reply if isinstance(reply, dict) else {'move': reply}
-        return {'content': json.dumps(payload), 'usage': {}, 'model': 'test/scripted'}
+        if isinstance(reply, Exception):
+            raise reply
+        payload = dict(reply) if isinstance(reply, dict) else {'move': reply}
+        usage = payload.pop('__usage', {})
+        return {'content': json.dumps(payload), 'usage': usage, 'model': 'test/scripted'}
 
 
 def wait_for(predicate, timeout=5.0, message='condition not met'):
@@ -616,6 +620,212 @@ class TakebackAndDrawTests(ArenaTestCase):
         self.assertTrue(arena.snapshot()['can_offer_draw'])
 
 
+CATALOG = {'data': [
+    {'id': 'openai/gpt-x', 'name': 'GPT X', 'context_length': 128000,
+     'pricing': {'prompt': '0.000003', 'completion': '0.000015'},
+     'supported_parameters': ['max_tokens', 'reasoning'],
+     'reasoning': {'supported_efforts': ['low', 'medium', 'high']}},
+    {'id': 'meta/llama:free', 'name': 'Llama (free)', 'pricing': {'prompt': '0', 'completion': '0'},
+     'supported_parameters': ['max_tokens']},
+    {'name': 'entry without an id'},
+    'not a dict',
+]}
+SCHOLAR_FEN = 'r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4'
+
+
+class CatalogTests(ArenaTestCase):
+    def catalog(self, fetch=lambda: CATALOG):
+        calls = []
+
+        def counted():
+            calls.append(1)
+            return fetch()
+        catalog = llm_chess.ModelCatalog(fetch=counted)
+        catalog.calls = calls
+        return catalog
+
+    def test_catalog_parse_and_cache(self):
+        catalog = self.catalog()
+        models, error = catalog.get()
+        self.assertIsNone(error)
+        self.assertEqual([m['id'] for m in models], ['meta/llama:free', 'openai/gpt-x'])
+        gpt = models[1]
+        self.assertEqual((gpt['prompt_per_m'], gpt['completion_per_m'], gpt['context']), (3.0, 15.0, 128000))
+        self.assertEqual(gpt['efforts'], ['low', 'medium', 'high'])
+        self.assertIsNone(models[0]['efforts'])
+        catalog.get()
+        self.assertEqual(len(catalog.calls), 1)
+
+    def test_catalog_validation_suffixes(self):
+        arena = self.make_arena(ScriptedProvider([], delay=2))
+        arena.catalog = self.catalog()
+        arena.catalog.get()
+        arena.start({'white': 'openai/gpt-x:nitro', 'black': 'meta/llama:free'})
+        arena.stop()
+        arena.worker.join(2)
+        with self.assertRaisesRegex(llm_chess.UnknownModel, 'Did you mean: openai/gpt-x'):
+            arena.start({'white': 'openai/gpt-y', 'black': 'meta/llama:free'})
+        arena.start({'white': 'openai/gpt-y', 'black': 'meta/llama:free', 'skip_model_check': True})
+        self.assertEqual(arena.config['white'], 'openai/gpt-y')
+
+    def test_catalog_failure_does_not_block_start(self):
+        def broken():
+            raise OSError('offline')
+        arena = self.make_arena(ScriptedProvider([], delay=2))
+        arena.catalog = self.catalog(broken)
+        models, error = arena.catalog.get()
+        self.assertIsNone(models)
+        self.assertIn('OSError', error)
+        arena.start({'white': 'anything/goes', 'black': 'test/b'})
+        self.assertEqual(arena.status, 'running')
+        arena.catalog.get()
+        self.assertEqual(len(arena.catalog.calls), 1, 'a failed fetch is not retried immediately')
+
+
+class OpenRouterContractTests(ArenaTestCase):
+    def test_http_error_mapping(self):
+        body = json.dumps({'error': {'code': 0, 'message': 'details here'}}).encode()
+        for status, pattern, retryable in [(401, 'API key', False), (402, 'credits', False),
+                                           (403, 'blocked', False), (404, 'Model not found', False),
+                                           (400, 'HTTP 400', False), (408, 'HTTP 408', True),
+                                           (429, 'HTTP 429', True), (502, 'HTTP 502', True),
+                                           (503, 'HTTP 503', True)]:
+            with self.subTest(status=status):
+                with self.assertRaisesRegex(llm_chess.ApiError, pattern) as caught:
+                    llm_chess.openrouter_result(status, body, None, 'm')
+                self.assertEqual(caught.exception.retryable, retryable)
+                self.assertIn('details here', str(caught.exception))
+
+    def test_error_inside_200_is_retryable(self):
+        raw = json.dumps({'choices': [{'error': {'message': 'provider crashed'}, 'finish_reason': 'error',
+                                       'message': {'content': ''}}]}).encode()
+        with self.assertRaisesRegex(llm_chess.ApiError, 'provider crashed') as caught:
+            llm_chess.openrouter_result(200, raw, None, 'm')
+        self.assertTrue(caught.exception.retryable)
+        ok = json.dumps({'id': 'gen-1', 'model': 'm', 'choices': [{'message': {'content': '{"move":"e2e4"}'},
+                         'finish_reason': 'stop'}], 'usage': {'cost': 0.001}}).encode()
+        result = llm_chess.openrouter_result(200, ok, None, 'm')
+        self.assertEqual((result['content'], result['usage']['cost']), ('{"move":"e2e4"}', 0.001))
+
+    def test_parse_retry_after(self):
+        self.assertEqual(llm_chess.parse_retry_after('7'), 7.0)
+        self.assertEqual(llm_chess.parse_retry_after('1000'), 60.0)
+        self.assertIsNone(llm_chess.parse_retry_after('Wed, 21 Oct 2026 07:28:00 GMT'))
+        self.assertIsNone(llm_chess.parse_retry_after(None))
+        with self.assertRaises(llm_chess.ApiError) as caught:
+            llm_chess.openrouter_result(429, b'{}', 7.0, 'm')
+        self.assertEqual(caught.exception.retry_after, 7.0)
+
+    def test_retry_after_capped_by_deadline(self):
+        limited = llm_chess.ApiError('OpenRouter HTTP 429', True, retry_after=30)
+        arena = self.make_arena(ScriptedProvider([limited] * 3))
+        started = time.monotonic()
+        arena.start({'white': 'test/w', 'black': 'test/b', 'turn_seconds': 1})
+        self.wait_finished(arena, timeout=4)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(arena.reason, 'White lost on time')
+
+    def test_truncation_reports_reasoning_tokens(self):
+        response = {'content': '', 'finish_reason': 'length',
+                    'usage': {'completion_tokens': 100, 'completion_tokens_details': {'reasoning_tokens': 95}}}
+        with self.assertRaisesRegex(llm_chess.ApiError, '95 of 100'):
+            llm_chess.response_move(response, chess.Board())
+
+    def test_usage_totals_sum_all_attempts(self):
+        usage1 = {'prompt_tokens': 100, 'completion_tokens': 20, 'cost': 0.001,
+                  'completion_tokens_details': {'reasoning_tokens': 5}}
+        usage2 = {'prompt_tokens': 110, 'completion_tokens': 30, 'cost': 0.002}
+        arena = self.make_arena(ScriptedProvider([{'move': 'e2e5', '__usage': usage1},
+                                                  {'move': 'e2e4', '__usage': usage2}]))
+        arena.start(HUMAN_BLACK)
+        self.wait_human_turn(arena, 1)
+        totals = arena.snapshot()['usage_totals']
+        self.assertEqual(totals['White'], {'requests': 2, 'prompt_tokens': 210, 'completion_tokens': 50,
+                                           'reasoning_tokens': 5, 'cost': 0.003})
+        self.assertEqual(totals['Black']['requests'], 0)
+        self.assertEqual(self.saved_record(arena)['usage_totals']['White']['cost'], 0.003)
+
+
+class PromptStyleTests(ArenaTestCase):
+    def test_rich_prompt_contents(self):
+        board = chess.Board()
+        for san in ('e4', 'e5', 'Qh5'):
+            board.push_san(san)
+        prompt = build_prompt(board, ['e4', 'e5', 'Qh5'], 'bad', {'opponent_human': True, 'draw_offered': False},
+                              'rich')
+        self.assertIn('You are playing chess as Black against a human player', prompt)
+        self.assertIn('8 | r n b q k b n r', prompt)
+        self.assertIn('    a b c d e f g h', prompt)
+        self.assertIn('Game so far (PGN): 1. e4 e5 2. Qh5', prompt)
+        self.assertIn('Last move: White played Qh5.', prompt)
+        self.assertIn('"offer_draw": true', prompt)
+        self.assertTrue(prompt.endswith('\nPrevious attempt failed: bad'))
+        self.assertNotIn('You are in check', prompt)
+
+    def test_rich_prompt_from_fen_and_check(self):
+        board = chess.Board(SCHOLAR_FEN)
+        board.push_san('Bxf7+')
+        prompt = build_prompt(board, ['Bxf7+'], '', {}, 'rich')
+        self.assertIn('Game so far (PGN): 4. Bxf7+', prompt)
+        self.assertIn('You are in check.', prompt)
+        self.assertIn('another AI model', prompt)
+        fresh = build_prompt(chess.Board(), [], '', {}, 'rich')
+        self.assertIn('Game so far (PGN): none yet', fresh)
+        self.assertNotIn('Last move', fresh)
+
+    def test_prompt_style_config(self):
+        provider = ScriptedProvider([], delay=2)
+        arena = self.make_arena(provider)
+        arena.start({'white': 'test/w', 'black': 'test/b'})
+        self.assertEqual(arena.config['prompt_style'], 'classic')
+        arena.stop()
+        arena.worker.join(2)
+        arena.start({'white': 'test/w', 'black': 'test/b', 'prompt_style': 'rich'})
+        self.assertEqual(self.saved_record(arena)['config']['prompt_style'], 'rich')
+        arena.stop()
+        arena.worker.join(2)
+        with self.assertRaisesRegex(ValueError, 'prompt style'):
+            arena.start({'white': 'test/w', 'black': 'test/b', 'prompt_style': 'fancy'})
+
+
+class StartFenTests(ArenaTestCase):
+    def test_start_fen_game_and_pgn(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(dict(HOT_SEAT, start_fen='  ' + SCHOLAR_FEN + ' '))
+        self.wait_human_turn(arena, 0)
+        self.assertEqual(arena.board.fen(), SCHOLAR_FEN)
+        arena.human_move('Qxf7#')
+        self.wait_finished(arena)
+        self.assertEqual((arena.result, arena.reason), ('1-0', 'Checkmate'))
+        pgn = self.saved_pgn(arena)
+        self.assertIn(f'[FEN "{SCHOLAR_FEN}"]', pgn)
+        self.assertIn('[SetUp "1"]', pgn)
+        self.assertIn('4. Qxf7#', pgn)
+        self.assertEqual(self.saved_record(arena)['config']['start_fen'], SCHOLAR_FEN)
+
+    def test_start_fen_validation(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        fools_mate = 'rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3'
+        for fen, pattern in [('garbage', 'not a valid FEN'),
+                             ('8/8/8/8/8/8/8/8 w - - 0 1', 'not a legal'),
+                             (fools_mate, 'already over'),
+                             ('x' * 200, 'not a valid FEN')]:
+            with self.subTest(fen=fen[:20]):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    arena.start(dict(HOT_SEAT, start_fen=fen))
+        self.assertIsNone(arena.worker)
+        self.assertEqual(os.listdir(self.tmp.name), [])
+
+    def test_takeback_from_fen(self):
+        arena = self.make_arena(ScriptedProvider(['g8f6']))
+        arena.start(dict(HUMAN_WHITE, start_fen=chess.Board().fen().replace(' 0 1', ' 0 1')))
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        self.wait_human_turn(arena, 2)
+        arena.takeback()
+        self.assertEqual(arena.board.fen(), chess.STARTING_FEN)
+
+
 class HttpTests(ArenaTestCase):
     def setUp(self):
         super().setUp()
@@ -684,6 +894,22 @@ class HttpTests(ArenaTestCase):
         self.assertEqual(self.call('POST', '/api/draw', {'action': 'accept'})[0], 200)
         state = json.loads(self.call('GET', '/api/state')[1])
         self.assertEqual(state['result'], '1/2-1/2')
+
+    def test_http_models_and_unknown_model(self):
+        self.arena.catalog = llm_chess.ModelCatalog(fetch=lambda: CATALOG)
+        status, data = self.call('GET', '/api/models')
+        self.assertEqual(status, 200)
+        payload = json.loads(data)
+        self.assertIsNone(payload['error'])
+        self.assertEqual(len(payload['models']), 2)
+        status, data = self.call('POST', '/api/start', {'white': 'openai/gpt-y', 'black': 'openai/gpt-x'})
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(data)['code'], 'unknown_model')
+
+    def test_http_models_demo(self):
+        self.arena.demo = True
+        payload = json.loads(self.call('GET', '/api/models')[1])
+        self.assertEqual([m['id'] for m in payload['models']], ['demo/random-legal'])
 
 
 if __name__ == '__main__':
