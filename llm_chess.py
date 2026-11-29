@@ -958,11 +958,18 @@ def summarize(record):
                 stats['moves'] += 1
                 stats['move_seconds'] += number(move.get('seconds'))
         stats['cost'] = round(stats['cost'], 8)
+        stats['backend'] = 'human' if player == 'human' else backend_of(name)
         sides[side] = stats
+    review = review_game(record, lambda fen: None)  # stored evaluations only; no engine while listing
+    for side, summary in review['sides'].items():
+        sides[side].update({'accuracy': summary['accuracy'], 'blunders': summary['blunders'],
+                            'reviewed': summary['moves']})
     return {'id': game_id, 'date': f'{game_id[0:4]}-{game_id[4:6]}-{game_id[6:8]} {game_id[9:11]}:{game_id[11:13]}',
             'demo': bool(record.get('demo')), 'status': str(record.get('status', '')), 'result': str(record.get('result', '*')),
             'reason': str(record.get('reason', ''))[:300], 'end_kind': record.get('end_kind'),
-            'moves': len(record['moves']), 'start_fen': config.get('start_fen'), 'sides': sides}
+            'moves': len(record['moves']), 'start_fen': config.get('start_fen'), 'sides': sides,
+            'prompt_style': config.get('prompt_style') or 'classic', 'event': config.get('event'),
+            'constrained': bool(config.get('constrain_moves'))}
 
 
 class GameLibrary:
@@ -1011,20 +1018,44 @@ class GameLibrary:
         return found
 
 
-def leaderboard(summaries):
-    """Chronological Elo (start 1500, K=32) plus reliability metrics, from non-demo games."""
+def event_name(game):
+    """Tournament name from a game's event label ('Cup · Final · Game 1' -> 'Cup')."""
+    return (game.get('event') or '').split(' · ')[0] or None
+
+
+def leaderboard_options(summaries):
+    """Filter values present in the non-demo library."""
+    games = [g for g in summaries if not g['demo']]
+    return {'styles': sorted({g.get('prompt_style') or 'classic' for g in games}),
+            'backends': sorted({s.get('backend') for g in games for s in g['sides'].values()} - {'human', None}),
+            'events': sorted({event_name(g) for g in games} - {None})}
+
+
+def leaderboard(summaries, style=None, backend=None, event=None):
+    """Chronological Elo (start 1500, K=32) plus reliability and accuracy metrics, from non-demo games.
+
+    Optional filters keep only games with that prompt style, a side on that backend, or that tournament.
+    """
     players = {}
     for game in sorted(summaries, key=lambda g: g['id']):
         white, black = game['sides']['White'], game['sides']['Black']
         if game['demo'] or (white['player'] == 'human' and black['player'] == 'human'):
             continue
+        if (style and game.get('prompt_style') != style or event and event_name(game) != event
+                or backend and backend not in (white.get('backend'), black.get('backend'))):
+            continue
         for side in (white, black):
             entry = players.setdefault(side['key'], {'key': side['key'], 'type': side['player'], 'games': 0, 'rated': 0,
                                                      'wins': 0, 'draws': 0, 'losses': 0, 'elo': 1500.0, 'ok': 0,
-                                                     'invalid': 0, 'moves': 0, 'move_seconds': 0.0, 'cost': 0.0})
+                                                     'invalid': 0, 'moves': 0, 'move_seconds': 0.0, 'cost': 0.0,
+                                                     'accuracy_sum': 0.0, 'reviewed_games': 0, 'blunders': 0})
             entry['games'] += 1
             for field in ('ok', 'invalid', 'moves', 'move_seconds', 'cost'):
                 entry[field] += side[field]
+            if side.get('accuracy') is not None:
+                entry['accuracy_sum'] += side['accuracy']
+                entry['reviewed_games'] += 1
+                entry['blunders'] += side.get('blunders', 0)
         score = WHITE_SCORE.get(game['result'])
         if game['status'] != 'finished' or score is None or white['key'] == black['key']:
             continue
@@ -1044,7 +1075,9 @@ def leaderboard(summaries):
                       'elo': round(e['elo']) if e['rated'] else None,
                       'invalid_rate': round(100 * e['invalid'] / replies, 1) if replies else None,
                       'avg_cost': round(e['cost'] / e['games'], 4) if e['type'] == 'llm' and e['games'] else None,
-                      'avg_move_seconds': round(e['move_seconds'] / e['moves'], 1) if e['moves'] else None})
+                      'avg_move_seconds': round(e['move_seconds'] / e['moves'], 1) if e['moves'] else None,
+                      'accuracy': round(e['accuracy_sum'] / e['reviewed_games'], 1) if e['reviewed_games'] else None,
+                      'blunders_per_game': round(e['blunders'] / e['reviewed_games'], 2) if e['reviewed_games'] else None})
     return sorted(table, key=lambda p: (p['elo'] is None, -(p['elo'] or 0), -p['rated'], p['key']))
 
 
@@ -2725,7 +2758,11 @@ def make_handler(arena, token):
                 if path.startswith('/api/games/'):
                     return self.send(200, arena.library.load(path[len('/api/games/'):]))
                 if path == '/api/leaderboard':
-                    return self.send(200, {'players': leaderboard(arena.library.summaries())})
+                    query = parse_qs(urlparse(self.path).query)
+                    pick = lambda name: (query.get(name, [''])[0] or None)
+                    summaries = arena.library.summaries()
+                    return self.send(200, {'players': leaderboard(summaries, pick('style'), pick('backend'), pick('event')),
+                                           'filters': leaderboard_options(summaries)})
                 if path == '/api/review':
                     game_id = parse_qs(urlparse(self.path).query).get('id', [''])[0]
                     return self.send(200, {'review': arena.review(game_id or None)})

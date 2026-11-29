@@ -1895,6 +1895,48 @@ class ClockTests(ArenaTestCase):
         self.assertIsNone(arena.snapshot()['clocks'], 'per-move mode has no game clocks')
 
 
+class LeaderboardFilterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.library = llm_chess.GameLibrary(self.tmp.name)
+
+    def game(self, stamp, white, black, result, **config):
+        path = write_record(self.tmp.name, stamp, white, black, result)
+        with open(path, encoding='utf-8') as handle:
+            record = json.load(handle)
+        record['config'].update(config)
+        if config.pop('reviewed', False):
+            record.update(reviewed_record([30, 400, -700, -700, -700, -700], start_eval=20))
+            record['id'] = stamp
+            record['config'].update({'white': white, 'black': black, 'white_player': 'llm', 'black_player': 'llm'})
+        with open(path, 'w', encoding='utf-8') as handle:
+            json.dump(record, handle)
+
+    def test_filters_and_options(self):
+        self.game('20261101T100000Z-000001', 'a/x', 'b/y', '1-0', prompt_style='rich')
+        self.game('20261102T100000Z-000002', 'claude-cli/sonnet', 'a/x', '0-1', prompt_style='classic', event='Cup · Final · Game 1')
+        self.game('20261103T100000Z-000003', 'local/llama3.2', 'b/y', '1/2-1/2', prompt_style='rich')
+        summaries = self.library.summaries()
+        self.assertEqual(summaries[0]['sides']['White']['backend'], 'local')
+        rich = {p['key'] for p in llm_chess.leaderboard(summaries, style='rich')}
+        self.assertEqual(rich, {'a/x', 'b/y', 'local/llama3.2'})
+        cli = {p['key'] for p in llm_chess.leaderboard(summaries, backend='claude-cli')}
+        self.assertEqual(cli, {'claude-cli/sonnet', 'a/x'})
+        cup = {p['key'] for p in llm_chess.leaderboard(summaries, event='Cup')}
+        self.assertEqual(cup, {'claude-cli/sonnet', 'a/x'})
+        options = llm_chess.leaderboard_options(summaries)
+        self.assertEqual(options, {'styles': ['classic', 'rich'], 'backends': ['claude-cli', 'local', 'openrouter'],
+                                   'events': ['Cup']})
+
+    def test_accuracy_columns(self):
+        self.game('20261101T100000Z-000001', 'm/white', 'm/black', '1-0', reviewed=True)
+        board = {p['key']: p for p in llm_chess.leaderboard(self.library.summaries())}
+        self.assertLess(board['m/white']['accuracy'], 80)
+        self.assertEqual(board['m/white']['blunders_per_game'], 1.0)
+        self.assertEqual(board['m/black']['blunders_per_game'], 0.0)
+
+
 class HttpTests(ArenaTestCase):
     def setUp(self):
         super().setUp()
