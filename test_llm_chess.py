@@ -1837,6 +1837,64 @@ class StructuredAndLocalTests(ArenaTestCase):
         self.assertTrue(caught.exception.retryable)
 
 
+CLOCK = {'time_control': 'clock', 'clock_seconds': 60, 'clock_increment': 2}
+
+
+class ClockTests(ArenaTestCase):
+    def test_clock_counts_down_and_adds_increment(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(dict(HOT_SEAT, **CLOCK))
+        self.wait_human_turn(arena, 0)
+        self.assertEqual(arena.snapshot()['clocks'], {'White': 60, 'Black': 60})
+        time.sleep(.3)
+        arena.human_move('e4')
+        white = arena.snapshot()['clocks']['White']
+        self.assertTrue(61 < white < 61.9, white)
+        self.wait_human_turn(arena, 1)
+        wait_for(lambda: (arena.snapshot()['remaining'] or 0) > 59, message='Black clock not armed')
+        self.assertIn('[TimeControl "60+2"]', self.saved_pgn(arena))
+        self.assertNotIn('HumanTimeControl', self.saved_pgn(arena))
+
+    def test_human_runs_out_of_game_time(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(dict(HUMAN_WHITE, time_control='clock', clock_seconds=1, clock_increment=0))
+        self.wait_finished(arena, timeout=4)
+        self.assertEqual((arena.result, arena.reason, arena.end_kind), ('0-1', 'White lost on time', 'time'))
+        self.assertEqual(arena.clocks['White'], 0)
+
+    def test_llm_deadline_is_its_clock(self):
+        arena = self.make_arena(ScriptedProvider(['e2e4'], delay=3))
+        started = time.monotonic()
+        arena.start({'white': 'test/w', 'black_player': 'human', 'turn_seconds': 120,
+                     'time_control': 'clock', 'clock_seconds': 1})
+        self.wait_finished(arena, timeout=4)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(arena.reason, 'White lost on time')
+
+    def test_resume_restores_clocks(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(dict(HOT_SEAT, **CLOCK))
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        arena.stop()
+        arena.worker.join(2)
+        saved = self.saved_record(arena)['clocks']
+        restarted = self.make_arena(ScriptedProvider([]))
+        restarted.resume(arena.game_id)
+        self.assertEqual(restarted.snapshot()['clocks'], saved)
+
+    def test_clock_settings_validated(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        for values, pattern in [(dict(HOT_SEAT, time_control='blitz'), 'time control'),
+                                (dict(HOT_SEAT, time_control='clock', clock_seconds=0), 'clock_seconds'),
+                                (dict(HOT_SEAT, time_control='clock', clock_increment=61), 'clock_increment')]:
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    arena.start(values)
+        arena.start(HOT_SEAT)
+        self.assertIsNone(arena.snapshot()['clocks'], 'per-move mode has no game clocks')
+
+
 class HttpTests(ArenaTestCase):
     def setUp(self):
         super().setUp()

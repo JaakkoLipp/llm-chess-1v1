@@ -1309,6 +1309,7 @@ class Arena:
             evaluator.listener = self._on_eval
         self.thinking = None  # live reasoning of the LLM to move: {side, model, ply, text}
         self.start_eval = None  # evaluation of the start position, for game review
+        self.clocks = None  # game-clock mode: seconds left per side
         self.tournament = TournamentManager(self)
         self.lock = threading.RLock()
         # Wakes the worker while it waits for a human move, resignation or stop.
@@ -1381,7 +1382,15 @@ class Arena:
                 raise ValueError('Saved game is corrupt: its moves do not replay legally.') from None
             takebacks = record.get('takebacks') if isinstance(record.get('takebacks'), list) else []
             self._begin(config, board, record['id'], record['moves'], record['attempts'], takebacks, 'Resumed',
-                        record.get('start_eval') if isinstance(record.get('start_eval'), dict) else None)
+                        record.get('start_eval') if isinstance(record.get('start_eval'), dict) else None,
+                        self._saved_clocks(record.get('clocks')))
+
+    @staticmethod
+    def _saved_clocks(value):
+        if isinstance(value, dict) and all(isinstance(value.get(side), (int, float)) and value[side] >= 0
+                                           for side in ('White', 'Black')):
+            return {side: float(value[side]) for side in ('White', 'Black')}
+        return None
 
     def _parse_config(self, values):
         """Validated (config, start board) from start-game values; raises ValueError."""
@@ -1404,6 +1413,8 @@ class Arena:
             config[side + '_reasoning'] = effort
         for key, default, low, high in [('turn_seconds', 120, 1, 600),
                                       ('human_seconds', 0, 0, 3600),
+                                      ('clock_seconds', 300, 1, 10800),
+                                      ('clock_increment', 0, 0, 60),
                                       ('max_moves', 0, 0, 1000),
                                       ('max_tokens', 8192, 64, 32768)]:
             try:
@@ -1413,6 +1424,10 @@ class Arena:
             if not math.isfinite(value) or not low <= value <= high or not value.is_integer():
                 raise ValueError(f'{key} must be an integer from {low} to {high}.')
             config[key] = int(value)
+        time_control = values.get('time_control', 'move')
+        if time_control not in ('move', 'clock'):
+            raise ValueError('Invalid time control; use move or clock.')
+        config['time_control'] = time_control
         constrain = values.get('constrain_moves', False)
         if not isinstance(constrain, bool):
             raise ValueError('Invalid constrain_moves setting; use true or false.')
@@ -1459,7 +1474,8 @@ class Arena:
             raise ValueError('LLM players need an OpenRouter API key. Add it in the New game tab.')
         return config, board
 
-    def _begin(self, config, board, game_id, moves=(), attempts=(), takebacks=(), reason='Game started', start_eval=None):
+    def _begin(self, config, board, game_id, moves=(), attempts=(), takebacks=(), reason='Game started', start_eval=None,
+               clocks=None):
         """Install a validated game and start its worker (caller holds the lock)."""
         self.directory.mkdir(parents=True, exist_ok=True)
         self.board = board
@@ -1467,6 +1483,10 @@ class Arena:
         self.game_id = game_id
         self.moves, self.attempts, self.takebacks = list(moves), list(attempts), list(takebacks)
         self.start_eval = start_eval
+        if config.get('time_control') == 'clock':
+            self.clocks = clocks or {side: float(config['clock_seconds']) for side in ('White', 'Black')}
+        else:
+            self.clocks = None
         self.status, self.reason, self.result, self.end_kind = 'running', reason, '*', None
         self.deadline, self.turn_limit, self.storage_error = None, None, None
         self.turn_started = time.monotonic()
@@ -1632,6 +1652,8 @@ class Arena:
         if reasoning:
             entry['reasoning'] = reasoning
         self.moves.append(entry)
+        if self.clocks is not None:  # game clock: spend the thinking time, then add the increment
+            self.clocks[side] = round(max(0.0, self.clocks[side] - seconds) + self.config.get('clock_increment', 0), 3)
         self.thinking = None
         self._evaluate_position()
         self.position_serial += 1
@@ -1734,9 +1756,9 @@ class Arena:
         critical section, so a fast human move cannot slip in unobserved.
         """
         serial = self.position_serial
-        limit = self.config['human_seconds']
-        self.deadline = time.monotonic() + limit if limit else None
-        self.turn_limit = limit or None
+        limit = self.clocks[side] if self.clocks is not None else self.config['human_seconds']
+        self.deadline = time.monotonic() + limit if limit or self.clocks is not None else None
+        self.turn_limit = limit if self.deadline is not None else None
         while True:
             if self.stop_event.is_set() or self.status != 'running':
                 return False
@@ -1759,6 +1781,8 @@ class Arena:
 
     def _forfeit(self, reason, kind):
         winner = not self.board.turn
+        if kind == 'time' and self.clocks is not None:
+            self.clocks['White' if self.board.turn else 'Black'] = 0.0
         if self.board.has_insufficient_material(winner):
             self._finish('finished', '1/2-1/2', reason + '; opponent has insufficient mating material', kind)
         else:
@@ -1852,8 +1876,9 @@ class Arena:
                 progress = self._progress_callback(serial, side, model)
                 self.thinking = None
                 started = time.monotonic()
-                deadline = started + self.config['turn_seconds']
-                self.deadline, self.turn_limit = deadline, self.config['turn_seconds']
+                limit = self.clocks[side] if self.clocks is not None else self.config['turn_seconds']
+                deadline = started + limit
+                self.deadline, self.turn_limit = deadline, limit
                 self.reason = side + (' is considering a draw offer' if situation['draw_offered'] else ' is thinking')
             feedback = ''
             for attempt in range(1, 4):
@@ -1933,7 +1958,9 @@ class Arena:
             players = {side: self._player(side) for side in SIDES}
             human_limit = self.config['human_seconds']
             human_control = '1/' + str(human_limit) if human_limit else '-'
-            if 'llm' in players.values():
+            if self.config.get('time_control') == 'clock':
+                game.headers['TimeControl'] = f"{self.config['clock_seconds']}+{self.config.get('clock_increment', 0)}"
+            elif 'llm' in players.values():
                 game.headers['TimeControl'] = '1/' + str(self.config['turn_seconds'])
             else:
                 game.headers['TimeControl'] = human_control
@@ -1941,7 +1968,7 @@ class Arena:
                 game.headers[side.capitalize() + 'Player'] = player
                 if player == 'llm':
                     game.headers[side.capitalize() + 'ReasoningEffort'] = self.config.get(side + '_reasoning', 'default')
-            if 'human' in players.values():
+            if 'human' in players.values() and self.config.get('time_control') != 'clock':
                 game.headers['HumanTimeControl'] = human_control
             if self.takebacks:
                 game.headers['Takebacks'] = str(len(self.takebacks))
@@ -1956,7 +1983,8 @@ class Arena:
         return {'app_version': APP_VERSION, 'id': self.game_id, 'demo': self.demo, 'config': self.config,
                 'status': self.status, 'result': self.result, 'reason': self.reason, 'end_kind': self.end_kind,
                 'fen': self.board.fen(), 'moves': self.moves, 'attempts': self.attempts,
-                'takebacks': self.takebacks, 'usage_totals': self.usage_totals(), 'start_eval': self.start_eval}
+                'takebacks': self.takebacks, 'usage_totals': self.usage_totals(), 'start_eval': self.start_eval,
+                'clocks': dict(self.clocks) if self.clocks is not None else None}
 
     def _save(self):
         if not self.game_id:
@@ -2124,14 +2152,15 @@ class TournamentManager:
             if per_match not in (1, 2):
                 raise ValueError('games_per_match must be 1 or 2.')
             settings = {k: values[k] for k in ('turn_seconds', 'max_tokens', 'max_moves', 'prompt_style',
-                                               'stream_reasoning', 'constrain_moves') if k in values}
+                                               'stream_reasoning', 'constrain_moves', 'time_control', 'clock_seconds',
+                                               'clock_increment') if k in values}
             settings.setdefault('max_moves', 150)
             config = None
             for entry in participants:  # same checks as a game: API key, CLI availability, settings
                 config, _ = self.arena._parse_config(dict(settings, white=entry['model'], black_player='human',
                                                           skip_model_check=True))
             settings = {k: config[k] for k in ('turn_seconds', 'max_tokens', 'max_moves', 'prompt_style', 'stream_reasoning',
-                                               'constrain_moves')}
+                                               'constrain_moves', 'time_control', 'clock_seconds', 'clock_increment')}
             if not self.arena.demo and values.get('skip_model_check') is not True:
                 for entry in participants:
                     if backend_of(entry['model']) == 'openrouter':
