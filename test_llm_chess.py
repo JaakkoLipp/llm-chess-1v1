@@ -1284,7 +1284,7 @@ class EvalTests(ArenaTestCase):
         self.wait_human_turn(arena, 0)
         arena.human_move('e4')
         wait_for(lambda: 'eval' in arena.moves[0], message='move eval never stored')
-        self.assertEqual(arena.moves[0]['eval'], {'cp': 120, 'mate': None})
+        self.assertEqual(arena.moves[0]['eval'], {'cp': 120, 'mate': None, 'white_win': 60.9})
         wait_for(lambda: self.saved_record(arena)['moves'][0].get('eval') is not None)
         state = arena.snapshot()
         self.assertEqual((state['eval']['label'], state['engine']['available']), ('+1.2', True))
@@ -1642,6 +1642,77 @@ class CliProviderTests(ArenaTestCase):
         self.assertIn('claude-cli/opus', ids)
         self.assertFalse(any(i.startswith('codex-cli/') for i in ids))
         self.assertTrue(all(m['subscription'] for m in router.models()))
+
+
+def reviewed_record(evals, start_eval=None, sans=('e4', 'e5', 'Qh5', 'Nc6', 'Bc4', 'Nf6', 'Qxf7#'), start_fen=None):
+    board = chess.Board(start_fen) if start_fen else chess.Board()
+    moves = []
+    for i, san in enumerate(sans):
+        side = 'White' if board.turn else 'Black'
+        move = board.parse_san(san)
+        board.push(move)
+        entry = {'ply': i + 1, 'side': side, 'player': 'llm', 'model': 'm/' + side.lower(), 'san': san,
+                 'uci': move.uci(), 'seconds': 1.0, 'fen': board.fen()}
+        if i < len(evals) and evals[i] is not None:
+            entry['eval'] = {'cp': evals[i], 'mate': None}
+        moves.append(entry)
+    record = {'id': '20261129T100000Z-00abcd', 'config': {'start_fen': start_fen, 'white_player': 'llm',
+                                                         'black_player': 'llm'}, 'moves': moves, 'attempts': []}
+    if start_eval is not None:
+        record['start_eval'] = {'cp': start_eval, 'mate': None}
+    return record
+
+
+class ReviewTests(ArenaTestCase):
+    def test_classification_and_accuracy(self):
+        record = reviewed_record([30, 400, -700, -700, -700, -700], start_eval=20)
+        calls = []
+        review = llm_chess.review_game(record, lambda fen: calls.append(fen))
+        marks = [m['mark'] for m in review['moves']]
+        self.assertEqual(marks[:3], ['', '?', '??'], 'equal, mistake (Black lets White win), blunder (White collapses)')
+        self.assertEqual(marks[-1], '', 'the mating move is never a mistake')
+        self.assertEqual(calls, [], 'stored evaluations and the finished position need no engine')
+        self.assertTrue(review['complete'])
+        white, black = review['sides']['White'], review['sides']['Black']
+        self.assertEqual((white['blunders'], black['mistakes']), (1, 1))
+        self.assertLess(white['accuracy'], 80)
+        self.assertGreater(white['acpl'], 100)
+        self.assertEqual(len(review['white_win']), 8)
+        self.assertEqual(review['white_win'][-1], 100.0)
+
+    def test_missing_evaluations_are_computed(self):
+        record = reviewed_record([30, None, 25], sans=('e4', 'e5', 'Nf3'))
+        asked = []
+
+        def evaluate(fen):
+            asked.append(fen)
+            return {'cp': 15, 'mate': None, 'white_win': 51.4, 'label': '+0.1'}
+        review = llm_chess.review_game(record, evaluate)
+        self.assertEqual(len(asked), 2, 'start position and the move without a stored evaluation')
+        self.assertTrue(review['complete'])
+        partial = llm_chess.review_game(reviewed_record([30, None, 25], sans=('e4', 'e5', 'Nf3')), lambda fen: None)
+        self.assertFalse(partial['complete'])
+        self.assertIsNone(partial['moves'][0]['mark'])
+
+    def test_review_endpoint_and_start_eval(self):
+        service = llm_chess.EvalService(factory=lambda: FakeEngine())
+        arena = Arena(self.tmp.name, ScriptedProvider([]), evaluator=service)
+        self.addCleanup(self._shutdown, arena)
+        arena.start(HOT_SEAT)
+        wait_for(lambda: arena.record().get('start_eval') is not None, message='start position evaluation not stored')
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        wait_for(lambda: arena.moves[0].get('eval', {}).get('white_win') is not None)
+        review = arena.review()
+        self.assertTrue(review['complete'])
+        self.assertEqual(review['moves'][0]['mark'], '')
+        self.assertEqual(self.saved_record(arena)['start_eval']['cp'], 120)
+        arena.stop()
+        arena.worker.join(2)
+        self.assertTrue(arena.review(arena.game_id)['complete'])
+        bare = self.make_arena(ScriptedProvider([]))
+        with self.assertRaisesRegex(ValueError, 'Stockfish'):
+            bare.review(arena.game_id)
 
 
 class HttpTests(ArenaTestCase):

@@ -977,6 +977,66 @@ def finished_eval(board):
     return {'cp': None, 'mate': 0, 'white_win': 100.0 if outcome.winner else 0.0, 'label': outcome.result()}
 
 
+def win_chance(evaluation):
+    """White's win chance (0-100) from an evaluation dict with white_win, or cp/mate."""
+    if not isinstance(evaluation, dict):
+        return None
+    if isinstance(evaluation.get('white_win'), (int, float)):
+        return float(evaluation['white_win'])
+    mate, cp = evaluation.get('mate'), evaluation.get('cp')
+    if isinstance(mate, int) and mate != 0:
+        return 100.0 if mate > 0 else 0.0
+    if isinstance(cp, (int, float)):
+        return 50 + 50 * (2 / (1 + math.exp(-0.00368208 * cp)) - 1)
+    return None
+
+
+def review_game(record, evaluate):
+    """Stockfish quick review: per-move marks (?!, ?, ??) and per-side accuracy.
+
+    Uses evaluations stored on the record; evaluate(fen) fills gaps (it may return None).
+    Marks follow the mover's win-chance drop: >=10 inaccuracy, >=20 mistake, >=30 blunder.
+    """
+    config, moves = record.get('config') or {}, record.get('moves') or []
+    fens = [config.get('start_fen') or chess.STARTING_FEN] + [m.get('fen') for m in moves]
+    stored = [record.get('start_eval')] + [m.get('eval') for m in moves]
+    chances, centipawns = [], []
+    for fen, known in zip(fens, stored):
+        try:
+            finished = finished_eval(chess.Board(fen))
+        except (TypeError, ValueError):
+            finished = None
+        evaluation = finished or (known if win_chance(known) is not None else None) or (evaluate(fen) if fen else None)
+        chances.append(win_chance(evaluation))
+        centipawns.append(evaluation.get('cp') if isinstance(evaluation, dict) else None)
+    sides = {side: {'accuracy': None, 'acpl': None, 'inaccuracies': 0, 'mistakes': 0, 'blunders': 0, 'moves': 0}
+             for side in ('White', 'Black')}
+    accuracies, losses, marked = {'White': [], 'Black': []}, {'White': [], 'Black': []}, []
+    for index, move in enumerate(moves):
+        side, before, after = move.get('side'), chances[index], chances[index + 1]
+        if side not in sides or before is None or after is None:
+            marked.append({'ply': index + 1, 'side': side, 'mark': None, 'drop': None})
+            continue
+        sign = 1 if side == 'White' else -1
+        drop = max(0.0, sign * (before - after))
+        mark = '??' if drop >= 30 else '?' if drop >= 20 else '?!' if drop >= 10 else ''
+        summary = sides[side]
+        summary['moves'] += 1
+        if mark:
+            summary[{'??': 'blunders', '?': 'mistakes', '?!': 'inaccuracies'}[mark]] += 1
+        accuracies[side].append(max(0.0, min(100.0, 103.1668 * math.exp(-0.04354 * drop) - 3.1669)))
+        if centipawns[index] is not None and centipawns[index + 1] is not None:
+            losses[side].append(min(1000, max(0, sign * (centipawns[index] - centipawns[index + 1]))))
+        marked.append({'ply': index + 1, 'side': side, 'mark': mark, 'drop': round(drop, 1)})
+    for side, summary in sides.items():
+        if accuracies[side]:
+            summary['accuracy'] = round(sum(accuracies[side]) / len(accuracies[side]), 1)
+        if losses[side]:
+            summary['acpl'] = round(sum(losses[side]) / len(losses[side]))
+    return {'moves': marked, 'sides': sides, 'complete': all(c is not None for c in chances),
+            'white_win': [None if c is None else round(c, 1) for c in chances]}
+
+
 class EvalService:
     """One Stockfish process: background evaluation of the latest position plus on-demand lookups."""
     THINK_SECONDS, CACHE_SIZE = .3, 5000
@@ -1020,7 +1080,7 @@ class EvalService:
             if result and listener:
                 listener(fen, result)
 
-    def evaluate(self, fen):
+    def evaluate(self, fen, think=None):
         """Cached or fresh evaluation; None if the position or the engine is unusable."""
         hit = self.cached(fen)
         if hit:
@@ -1034,7 +1094,7 @@ class EvalService:
             if self.error:
                 return None
             with self.engine_lock:
-                result = self._analyse(board)
+                result = self._analyse(board, think)
             if result is None:
                 return None
         with self.cache_lock:
@@ -1043,7 +1103,7 @@ class EvalService:
                 self.cache.popitem(last=False)
         return result
 
-    def _analyse(self, board):
+    def _analyse(self, board, think=None):
         for attempt in (1, 2):  # one restart after a crash, then give up
             try:
                 if self.engine is None:
@@ -1055,7 +1115,7 @@ class EvalService:
                         except (chess.engine.EngineError, AttributeError, TypeError):
                             pass
                     self.name = (getattr(self.engine, 'id', None) or {}).get('name') or 'UCI engine'
-                info = self.engine.analyse(board, chess.engine.Limit(time=self.think))
+                info = self.engine.analyse(board, chess.engine.Limit(time=think or self.think))
                 return eval_from_score(info['score'].white())
             except KeyError:
                 return None
@@ -1140,6 +1200,7 @@ class Arena:
         if evaluator is not None:
             evaluator.listener = self._on_eval
         self.thinking = None  # live reasoning of the LLM to move: {side, model, ply, text}
+        self.start_eval = None  # evaluation of the start position, for game review
         self.tournament = TournamentManager(self)
         self.lock = threading.RLock()
         # Wakes the worker while it waits for a human move, resignation or stop.
@@ -1211,7 +1272,8 @@ class Arena:
             except (KeyError, TypeError, ValueError):
                 raise ValueError('Saved game is corrupt: its moves do not replay legally.') from None
             takebacks = record.get('takebacks') if isinstance(record.get('takebacks'), list) else []
-            self._begin(config, board, record['id'], record['moves'], record['attempts'], takebacks, 'Resumed')
+            self._begin(config, board, record['id'], record['moves'], record['attempts'], takebacks, 'Resumed',
+                        record.get('start_eval') if isinstance(record.get('start_eval'), dict) else None)
 
     def _parse_config(self, values):
         """Validated (config, start board) from start-game values; raises ValueError."""
@@ -1277,13 +1339,14 @@ class Arena:
             raise ValueError('LLM players need an OpenRouter API key. Add it in the New game tab.')
         return config, board
 
-    def _begin(self, config, board, game_id, moves=(), attempts=(), takebacks=(), reason='Game started'):
+    def _begin(self, config, board, game_id, moves=(), attempts=(), takebacks=(), reason='Game started', start_eval=None):
         """Install a validated game and start its worker (caller holds the lock)."""
         self.directory.mkdir(parents=True, exist_ok=True)
         self.board = board
         self.config = config
         self.game_id = game_id
         self.moves, self.attempts, self.takebacks = list(moves), list(attempts), list(takebacks)
+        self.start_eval = start_eval
         self.status, self.reason, self.result, self.end_kind = 'running', reason, '*', None
         self.deadline, self.turn_limit, self.storage_error = None, None, None
         self.turn_started = time.monotonic()
@@ -1393,13 +1456,31 @@ class Arena:
             self.evaluator.request(self.board.fen())
 
     def _on_eval(self, fen, result):
-        """Store a finished background evaluation on the move that produced the position."""
+        """Store a finished background evaluation on the move (or start position) it belongs to."""
+        stored = {'cp': result['cp'], 'mate': result['mate'], 'white_win': result['white_win']}
         with self.lock:
+            if not self.moves and self.start_eval is None and fen == (self.config.get('start_fen') or chess.STARTING_FEN):
+                self.start_eval = stored
+                self._save()
+                return
             for move in reversed(self.moves[-6:]):
                 if move.get('fen') == fen and 'eval' not in move:
-                    move['eval'] = {'cp': result['cp'], 'mate': result['mate']}
+                    move['eval'] = stored
                     self._save()
                     break
+
+    def review(self, game_id=None):
+        """Quick Stockfish review of the current game or a saved one."""
+        if self.evaluator is None or not self.evaluator.info()['available']:
+            raise ValueError('Game review needs Stockfish. Install it, or start the app with --stockfish PATH.')
+        with self.lock:
+            current = game_id in (None, '') or game_id == self.game_id
+            record = copy.deepcopy(self.record()) if current else None
+        if record is None:
+            record = self.library.load(game_id)
+        elif not record.get('id'):
+            raise ValueError('There is no game to review.')
+        return review_game(record, lambda fen: self.evaluator.evaluate(fen, think=.1))
 
     def _progress_callback(self, serial, side, model):
         def report(reasoning, content):
@@ -1755,7 +1836,7 @@ class Arena:
         return {'app_version': APP_VERSION, 'id': self.game_id, 'demo': self.demo, 'config': self.config,
                 'status': self.status, 'result': self.result, 'reason': self.reason, 'end_kind': self.end_kind,
                 'fen': self.board.fen(), 'moves': self.moves, 'attempts': self.attempts,
-                'takebacks': self.takebacks, 'usage_totals': self.usage_totals()}
+                'takebacks': self.takebacks, 'usage_totals': self.usage_totals(), 'start_eval': self.start_eval}
 
     def _save(self):
         if not self.game_id:
@@ -2495,6 +2576,9 @@ def make_handler(arena, token):
                     return self.send(200, arena.library.load(path[len('/api/games/'):]))
                 if path == '/api/leaderboard':
                     return self.send(200, {'players': leaderboard(arena.library.summaries())})
+                if path == '/api/review':
+                    game_id = parse_qs(urlparse(self.path).query).get('id', [''])[0]
+                    return self.send(200, {'review': arena.review(game_id or None)})
                 if path == '/api/tournament':
                     return self.send(200, {'tournament': arena.tournament.view()})
                 if path == '/api/reasoning':
