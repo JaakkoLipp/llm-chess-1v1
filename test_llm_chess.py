@@ -1240,6 +1240,7 @@ class EvalTests(ArenaTestCase):
         self.assertEqual((result['cp'], result['label'], result['white_win']), (120, '+1.2', 60.9))
         self.assertEqual(llm_chess.eval_from_score(Pov(chess.engine.Cp(-250), chess.WHITE).white())['label'], '-2.5')
         self.assertEqual(llm_chess.eval_from_score(Pov(chess.engine.Cp(0), chess.WHITE).white())['label'], '0.0')
+        self.assertEqual(llm_chess.eval_from_score(Pov(chess.engine.Cp(-4), chess.WHITE).white())['label'], '0.0')
         mate = llm_chess.eval_from_score(Pov(chess.engine.Mate(3), chess.WHITE).white())
         self.assertEqual((mate['mate'], mate['label'], mate['white_win']), (3, 'M3', 100.0))
         mated = llm_chess.eval_from_score(Pov(chess.engine.Mate(2), chess.BLACK).white())

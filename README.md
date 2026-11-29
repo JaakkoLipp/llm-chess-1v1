@@ -1,6 +1,6 @@
 # LLM Chess Arena 1v1
 
-Play chess between two OpenRouter models, or play against one yourself. The app shows a live board, player cards with clocks and live cost, the move list, and a log of every LLM request. It is one Python file and needs Python 3.10+.
+Play chess between two LLMs (OpenRouter, or your Claude / ChatGPT subscription through the Claude Code and Codex CLIs), play against one yourself, or run a knockout tournament. The app shows a live board, player cards with clocks and live cost, the move list, and a log of every LLM request. It is one Python file and needs Python 3.10+.
 
 ```sh
 python -m pip install chess
@@ -32,10 +32,58 @@ No key or credits? Run `python llm_chess.py --demo` and play against a random le
 - **In the move list**, offers are marked `(=)`.
 - **LLM-vs-LLM games** never include draw offers.
 
+## Watching them think: reasoning and the evaluation bar
+
+- **Reasoning panel** (under the board):
+  - **Live:** shows what the model to move is thinking, as it thinks.
+  - **After a move:** click any move in the list to read the reasoning behind it.
+  - **On/off:** turn the panel on or off with the **Reasoning** toggle above the board.
+  - **Streaming:** live streaming is on by default for OpenRouter models (**Advanced settings → Stream reasoning live**). With it off, the reasoning still appears once the move arrives.
+  - **Saving costs:** when streaming, Stop and Take back close the connection, which stops billing on providers that support it.
+  - **Not every model shares its reasoning:** many keep it hidden, and the panel says so. Reasoning models and a set reasoning effort give the best results.
+- **Evaluation bar** (beside the board, like chess.com):
+  - **What it shows:** Stockfish's view of who is winning, with the score at the winning end (`+1.2`, `M3`).
+  - **Requires Stockfish:** install it (`brew install stockfish`, `sudo apt install stockfish`, or a download from stockfishchess.org). The app finds it on `PATH`, in `/usr/games`, `/opt/homebrew/bin` and `/usr/local/bin`. Otherwise pass `--stockfish PATH`, or `--no-engine` to turn it off.
+  - **When it is visible:** shown by default for LLM-vs-LLM games and replays. Hidden by default when you are playing, because it would be engine help; the **Eval bar** toggle turns it on.
+  - **Saved with the game:** each position's evaluation is stored on its move in the JSON log.
+
+## Subscriptions instead of API keys: Claude Code and Codex
+
+You can use your Claude or ChatGPT subscription instead of OpenRouter credits:
+
+| Model ID | Runs through | Example |
+|---|---|---|
+| `claude-cli/<model>` | `claude -p` (Claude Code, logged in with your Claude subscription) | `claude-cli/sonnet`, `claude-cli/opus`, `claude-cli/default` |
+| `codex-cli/<model>` | `codex exec` (Codex CLI, logged in with your ChatGPT subscription) | `codex-cli/gpt-5-codex`, `codex-cli/default` |
+
+- **Where they work:** these IDs work anywhere a model ID does, including games, tournaments, the leaderboard and reasoning.
+- **No API key or credits:** sides that use them need no OpenRouter key and no credits.
+- **Reasoning effort:** it is passed through (`--effort` for Claude, `model_reasoning_effort` for Codex).
+- **Setup:** install and log in to the CLIs first (`claude`, then `/login`; `codex login`). When they are on `PATH` (or set with `--claude-cli PATH` / `--codex-cli PATH`), their models appear in autocomplete.
+- **How they run:** each request runs in an empty temporary folder, with your OpenRouter key removed from the environment.
+  - `claude -p` runs with all tools disabled.
+  - `codex exec` runs in its read-only sandbox with approvals off, and is told not to run commands. Codex has no switch to turn tools off.
+- **Limits:** subscription usage limits apply. If a limit stops a game, it is interrupted with the CLI's message, and you can resume it later.
+
+## Knockout tournaments
+
+The **Tournament** tab runs a single-elimination bracket of 2–16 LLMs until one champion is left.
+
+- **Seeding:** seeds follow the list order (**Shuffle seeds** randomizes them). When the number of entrants isn't a power of two, the top seeds get byes.
+- **Match format:** each match is **1 game**, or **2 games with colours swapped**. A tied match is decided by one **Armageddon** game, where a draw counts as a win for Black and the lower seed plays Black. A game that reaches the move cap (default 150) counts as a draw.
+- **Where it plays:** games run one at a time on the main board, with reasoning and the eval bar. Click a game in the bracket to replay it.
+- **Pausing and continuing:**
+  - **Pause after this game** stops after the current game.
+  - If a game is interrupted (credits, key, network), the tournament pauses with the reason, and **Continue** resumes that same game.
+  - Tournaments are saved under `chess_games/tournaments/` and come back paused after a restart.
+- **Leaderboard:** tournament games count towards it like any other game.
+
 ## Library, leaderboard and resuming
 
-- **Library** (tab next to **Game** and **New game**) lists saved games, newest first. Click one to replay it on the board:
+- **Replay step by step**: the button under the move list opens the current or just-finished game at its first position. **Library** lists all saved games, newest first; click one to replay it on the board:
   - **⏮ ◀ ▶ ⏭**, the ← → Home End keys, or a click on any move.
+  - **Autoplay** (0.5–2 s per move; Space plays and pauses).
+  - Each step shows that move's reasoning and evaluation. **Close replay** returns to the tab you came from.
   - A live game keeps running while you replay; **Back to live game** returns to it.
 - **Leaderboard** ranks every player in your saved non-demo games:
   - **Elo** starts at 1500 with K = 32, so treat a handful of games as a hint, not a verdict.
