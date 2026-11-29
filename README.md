@@ -65,6 +65,14 @@ You can use your Claude or ChatGPT subscription instead of OpenRouter credits:
   - `codex exec` runs in its read-only sandbox with approvals off, and is told not to run commands. Codex has no switch to turn tools off.
 - **Limits:** subscription usage limits apply. If a limit stops a game, it is interrupted with the CLI's message, and you can resume it later.
 
+## Local models (Ollama, LM Studio, llama.cpp)
+
+- **Model IDs**: `local/<model>` runs on an OpenAI-compatible server on your computer. The default is Ollama at `http://localhost:11434/v1`.
+- **Other servers**: change the address with `--local-url` or `$LOCAL_LLM_URL`, e.g. `--local-url http://localhost:1234/v1` for LM Studio. If your server needs a key, set `$LOCAL_LLM_API_KEY`.
+- **Autocomplete**: when the server is running, its models appear there.
+- **Cost**: local models need no OpenRouter key and no credits.
+- **Reasoning**: thinking models that wrap their reasoning in `<think>…</think>` have it shown in the reasoning panel, live while streaming.
+
 ## Knockout tournaments
 
 The **Tournament** tab runs a single-elimination bracket of 2–16 LLMs until one champion is left.
@@ -78,6 +86,13 @@ The **Tournament** tab runs a single-elimination bracket of 2–16 LLMs until on
   - Tournaments are saved under `chess_games/tournaments/` and come back paused after a restart.
 - **Leaderboard:** tournament games count towards it like any other game.
 
+## Game review
+
+- **Running a review**: **Review with Stockfish**, under the move list or in a replay, reviews the game quickly. Each move gets a mark: `?!` inaccuracy, `?` mistake or `??` blunder. Each side gets an accuracy percentage and an average centipawn loss.
+- **How marks are decided**: by how much the mover's chance of winning dropped, using lichess's method. A drop of 10 points is an inaccuracy, 20 a mistake and 30 a blunder.
+- **Speed**: live games already store an evaluation for each position, so their review is instant. Older games are evaluated on demand.
+- **Requirement**: Stockfish must be installed.
+
 ## Library, leaderboard and resuming
 
 - **Replay step by step**: the button under the move list opens the current or just-finished game at its first position. **Library** lists all saved games, newest first; click one to replay it on the board:
@@ -90,6 +105,9 @@ The **Tournament** tab runs a single-elimination bracket of 2–16 LLMs until on
   - Wins, draws and losses.
   - **Invalid**: the share of a model's answers that were not a legal move.
   - Average credits per game and seconds per move.
+  - **Accuracy** and **?? per game** come from the stored Stockfish evaluations.
+  - **Filters** narrow the table by prompt style, backend (OpenRouter, Claude CLI, Codex CLI, local) or tournament.
+  - Games played with *Legal moves only* are rated as a separate player (`model · legal-only`), because their invalid-reply rate means something different.
   - The same model at a different reasoning effort is listed separately, e.g. `model (high)`.
   - All humans count as one player, `Human`. Hot-seat games are not rated.
 - **Resume game** continues a stopped or interrupted game, for example after topping up credits (402) or fixing a key (401). It is offered on the result banner and in replay. The saved moves are replayed and checked before play continues in the same files.
@@ -108,6 +126,8 @@ The **Tournament** tab runs a single-elimination bracket of 2–16 LLMs until on
 
 Under **Advanced settings**:
 
+- **Time control**: *Limit per move* (the default) or a *Game clock with increment*, e.g. 5 minutes + 3 seconds per side.
+  - **With a game clock**: each side's remaining time is its deadline, for LLMs and humans alike, and the increment is added after every move. Both clocks show on the player cards, and running out loses. Takebacks do not refund time.
 - **Seconds per LLM turn**: default 120. Retries share one deadline.
 - **Seconds per human turn**: default 0 (untimed). If you set a limit and run out of time, you lose that game.
 - **Tokens per request**: default 8,192. Reasoning usually counts against this budget. If it runs out, the request log says how many tokens went to reasoning.
@@ -115,6 +135,7 @@ Under **Advanced settings**:
   - **Rich** (the default in the app) adds a board diagram, the game so far in numbered PGN, and the last move.
   - **Classic** is the exact prompt from v1.0–v1.3, for comparing against older games.
   - The API default stays `classic`, and every log records which style was used.
+- **Legal moves only**: for OpenRouter models that support structured outputs, the reply is limited to a legal move. The model hint says which models support it, and other models are unaffected.
 - **Start position (FEN)**: start from any legal position. The PGN gets `SetUp`/`FEN` headers, and move numbers continue from that position.
 - **Move cap**: default 0 (no cap).
 
