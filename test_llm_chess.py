@@ -1318,6 +1318,151 @@ class EvalTests(ArenaTestCase):
         self.assertTrue(service.info()['name'].startswith('Stockfish'))
 
 
+class BracketProvider:
+    """Model-driven play: 'win/*' mates 'lose/*' with either colour; two 'lose/*' shuffle to a repetition draw."""
+    SCRIPTS = {(True, 'win'): ['e2e4', 'f1c4', 'd1h5', 'h5f7'], (False, 'win'): ['e7e5', 'd8h4'],
+               (True, 'lose'): ['f2f3', 'g2g4'], (False, 'lose'): ['a7a6', 'a6a5', 'a5a4']}
+    SHUFFLE = {True: ('b1c3', 'c3b1'), False: ('b8c6', 'c6b8')}
+
+    def __init__(self, broken=()):
+        self.broken, self.lock, self.calls = set(broken), threading.Lock(), 0
+
+    def __call__(self, config, board, history, feedback, remaining, control, situation):
+        model = config['white'] if board.turn else config['black']
+        with self.lock:
+            self.calls += 1
+            if model in self.broken:
+                self.broken.discard(model)
+                raise llm_chess.ApiError('Not enough OpenRouter credits (402). Add credits, then start a new game.', False)
+        script, n = self.SCRIPTS[(board.turn, model.split('/')[0])], len(board.move_stack) // 2
+        options = ([script[n]] if n < len(script) else []) + list(self.SHUFFLE[board.turn])
+        uci = next((u for u in options if chess.Move.from_uci(u) in board.legal_moves), None)
+        uci = uci or next(iter(board.legal_moves)).uci()
+        return {'content': json.dumps({'move': uci}), 'usage': {}, 'model': model}
+
+
+def entrants(*models):
+    return [{'model': model, 'effort': 'default'} for model in models]
+
+
+class TournamentTests(ArenaTestCase):
+    def make(self, provider=None):
+        return self.make_arena(provider or BracketProvider())
+
+    def wait_tournament(self, arena, statuses=('finished',), timeout=20):
+        wait_for(lambda: arena.tournament.view()['status'] in statuses, timeout,
+                 f'tournament stuck: {arena.tournament.view() and arena.tournament.view()["message"]}')
+        return arena.tournament.view()
+
+    def test_bracket_positions(self):
+        self.assertEqual(llm_chess.bracket_positions(2), [1, 2])
+        self.assertEqual(llm_chess.bracket_positions(4), [1, 4, 2, 3])
+        self.assertEqual(llm_chess.bracket_positions(8), [1, 8, 4, 5, 2, 7, 3, 6])
+
+    def test_knockout_with_armageddon_tiebreak(self):
+        arena = self.make()
+        arena.tournament.start({'participants': entrants('win/a', 'lose/b', 'lose/c', 'lose/d'), 'max_moves': 30})
+        state = self.wait_tournament(arena)
+        keys = {p['seed']: p['key'] for p in state['participants']}
+        self.assertEqual(keys[state['champion']], 'win/a')
+        semi1, semi2 = state['rounds'][0]
+        self.assertEqual((semi1['a'], semi1['b'], semi1['winner']), (1, 4, 1))
+        self.assertEqual([(g['white'], g['black'], g['result']) for g in semi2['games']],
+                         [(2, 3, '1/2-1/2'), (2, 3, '1/2-1/2')])
+        self.assertTrue(semi2['games'][1]['armageddon'])
+        self.assertEqual(semi2['winner'], 3, 'Armageddon draw goes to Black, the lower seed')
+        final = state['rounds'][1][0]
+        self.assertEqual((final['a'], final['b'], final['winner']), (1, 3, 1))
+        record = arena.library.load(final['games'][0]['game_id'])
+        self.assertEqual(record['config']['event'], 'Knockout of 4 · Final · Game 1')
+        self.assertFalse(record['config']['takebacks'])
+        self.assertIn('[Event "Knockout of 4', arena.pgn())
+
+    def test_two_game_matches_swap_colours(self):
+        arena = self.make()
+        arena.tournament.start({'participants': entrants('lose/x', 'win/y'), 'games_per_match': 2, 'max_moves': 30})
+        state = self.wait_tournament(arena)
+        final = state['rounds'][0][0]
+        self.assertEqual([(g['white'], g['black'], g['result']) for g in final['games']], [(1, 2, '0-1'), (2, 1, '1-0')])
+        self.assertEqual((final['score'], state['champion']), ([0.0, 2.0], 2))
+
+    def test_byes_for_top_seeds(self):
+        arena = self.make()
+        arena.tournament.start({'participants': entrants('win/a', 'lose/b', 'lose/c'), 'max_moves': 30})
+        state = self.wait_tournament(arena)
+        bye = state['rounds'][0][0]
+        self.assertEqual((bye['a'], bye['b'], bye['winner'], bye['games']), (1, None, 1, []))
+        self.assertEqual(state['champion'], 1)
+
+    def test_error_pauses_and_continue_resumes_the_same_game(self):
+        arena = self.make(BracketProvider(broken={'win/a'}))
+        arena.tournament.start({'participants': entrants('win/a', 'lose/b'), 'max_moves': 30})
+        state = self.wait_tournament(arena, ('paused',))
+        self.assertIn('credits', state['message'])
+        game_id = state['rounds'][0][0]['games'][0]['game_id']
+        arena.tournament.resume()
+        state = self.wait_tournament(arena)
+        games = state['rounds'][0][0]['games']
+        self.assertEqual((len(games), games[0]['game_id'], games[0]['result']), (1, game_id, '1-0'))
+
+    def test_pause_waits_for_game_and_restart_comes_back_paused(self):
+        arena = self.make(BracketProvider(broken={'win/a'}))
+        arena.tournament.start({'participants': entrants('win/a', 'lose/b', 'lose/c', 'lose/d'), 'max_moves': 30})
+        self.wait_tournament(arena, ('paused',))
+        path = os.path.join(self.tmp.name, 'tournaments', arena.tournament.view()['id'] + '.json')
+        with open(path, encoding='utf-8') as handle:
+            saved = json.load(handle)
+        saved['status'] = 'running'
+        with open(path, 'w', encoding='utf-8') as handle:
+            json.dump(saved, handle)
+        restarted = self.make_arena(BracketProvider())
+        state = restarted.tournament.view()
+        self.assertEqual((state['id'], state['status']), (saved['id'], 'paused'))
+        self.assertIn('restarted', state['message'])
+        restarted.tournament.resume()
+        final = self.wait_tournament(restarted)
+        self.assertEqual({p['seed']: p['key'] for p in final['participants']}[final['champion']], 'win/a')
+
+    def test_abandon_stops_the_game(self):
+        arena = self.make(ScriptedProvider([], delay=2))
+        arena.tournament.start({'participants': entrants('m/a', 'm/b')})
+        wait_for(lambda: arena.status == 'running')
+        arena.tournament.abandon()
+        self.assertEqual(arena.tournament.view()['status'], 'abandoned')
+        arena.worker.join(3)
+        self.assertEqual(arena.status, 'stopped')
+        self.assertEqual(arena.tournament.view()['status'], 'abandoned')
+
+    def test_tournament_validation(self):
+        arena = self.make()
+        for values, pattern in [({'participants': entrants('a/x')}, 'between 2 and 16'),
+                                ({'participants': entrants(*[f'a/{i}' for i in range(17)])}, 'between 2 and 16'),
+                                ({'participants': entrants('a/x', 'a/x')}, 'listed twice'),
+                                ({'participants': entrants('a/x', '')}, 'needs a model'),
+                                ({'participants': [{'model': 'a/x', 'effort': 'huge'}, {'model': 'a/y'}]}, 'effort'),
+                                ({'participants': entrants('a/x', 'a/y'), 'games_per_match': 3}, 'games_per_match'),
+                                ({'participants': entrants('a/x', 'a/y'), 'turn_seconds': 0}, 'turn_seconds')]:
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    arena.tournament.start(values)
+        self.assertIsNone(arena.tournament.view())
+        keyless = self.make_arena(llm_chess.openrouter)
+        with self.assertRaisesRegex(ValueError, 'API key'):
+            keyless.tournament.start({'participants': entrants('a/x', 'a/y')})
+        arena.start(HOT_SEAT)
+        with self.assertRaisesRegex(ValueError, 'Stop the current game'):
+            arena.tournament.start({'participants': entrants('a/x', 'a/y')})
+
+    def test_snapshot_brief(self):
+        arena = self.make(ScriptedProvider([], delay=2))
+        self.assertIsNone(arena.snapshot()['tournament'])
+        arena.tournament.start({'participants': entrants('m/a', 'm/b'), 'name': 'Cup'})
+        wait_for(lambda: arena.snapshot()['tournament']['current'] is not None)
+        brief = arena.snapshot()['tournament']
+        self.assertEqual((brief['name'], brief['status'], brief['current']), ('Cup', 'running', 'Final · Game 1'))
+        arena.tournament.abandon()
+
+
 class HttpTests(ArenaTestCase):
     def setUp(self):
         super().setUp()
@@ -1438,6 +1583,19 @@ class HttpTests(ArenaTestCase):
         payload = json.loads(self.call('GET', '/api/eval?fen=' + fen)[1])
         self.assertEqual(payload['eval']['label'], '+1.2')
         self.assertEqual(self.call('GET', '/api/eval?fen=nonsense')[0], 400)
+
+    def test_http_tournament_endpoints(self):
+        self.arena.provider = BracketProvider()
+        self.assertIsNone(json.loads(self.call('GET', '/api/tournament')[1])['tournament'])
+        status, data = self.call('POST', '/api/tournament/start', {'participants': entrants('a/x'), 'max_moves': 30})
+        self.assertEqual(status, 400)
+        status, _ = self.call('POST', '/api/tournament/start',
+                              {'participants': entrants('win/a', 'lose/b'), 'max_moves': 30})
+        self.assertEqual(status, 200)
+        wait_for(lambda: json.loads(self.call('GET', '/api/tournament')[1])['tournament']['status'] == 'finished', 20)
+        state = json.loads(self.call('GET', '/api/state')[1])
+        self.assertEqual(state['tournament']['champion'], 'win/a')
+        self.assertEqual(self.call('POST', '/api/tournament/continue', {})[0], 400)
 
     def test_http_models_demo(self):
         self.arena.demo = True

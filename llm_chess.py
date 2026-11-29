@@ -922,6 +922,7 @@ class Arena:
         if evaluator is not None:
             evaluator.listener = self._on_eval
         self.thinking = None  # live reasoning of the LLM to move: {side, model, ply, text}
+        self.tournament = TournamentManager(self)
         self.lock = threading.RLock()
         # Wakes the worker while it waits for a human move, resignation or stop.
         self.turn_changed = threading.Condition(self.lock)
@@ -1585,7 +1586,314 @@ class Arena:
             for attempt in state['attempts']:
                 if isinstance(attempt.get('response'), dict):
                     attempt['response'].pop('reasoning', None)
-            return state
+        # Outside the arena lock: the tournament manager may hold its own lock while reading the arena.
+        state['tournament'] = self.tournament.brief()
+        return state
+
+
+def bracket_positions(size):
+    """Standard knockout seeding order: [1, 8, 4, 5, 2, 7, 3, 6] for 8, so top seeds meet last."""
+    positions = [1]
+    while len(positions) < size:
+        total = len(positions) * 2 + 1
+        positions = [seed for top in positions for seed in (top, total - top)]
+    return positions
+
+
+def match_label(matches, index):
+    return {1: 'Final', 2: f'Semifinal {index + 1}', 4: f'Quarterfinal {index + 1}'}.get(
+        matches, f'Round of {matches * 2}, match {index + 1}')
+
+
+class TournamentManager:
+    """A single-elimination bracket of LLMs, played one game at a time on the arena.
+
+    Lock order is always manager -> arena; the arena never calls into the manager while
+    holding its own lock.
+    """
+
+    def __init__(self, arena):
+        self.arena = arena
+        self.lock = threading.RLock()
+        self.state = None
+        self.runner = None
+        self.directory = Path(arena.directory) / 'tournaments'
+        self._load_latest()
+
+    # ----- persistence -----
+    def _save(self):
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            path = self.directory / f"{self.state['id']}.json"
+            temp = path.with_suffix('.json.tmp')
+            temp.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding='utf-8')
+            temp.replace(path)
+        except OSError as exc:
+            self.state['message'] = f'Could not save the tournament ({type(exc).__name__}).'
+
+    def _load_latest(self):
+        try:
+            paths = sorted((p for p in self.directory.glob('*.json') if GAME_ID_RE.fullmatch(p.stem)), reverse=True)
+        except OSError:
+            return
+        for path in paths:
+            try:
+                state = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(state, dict) and state.get('id') == path.stem and isinstance(state.get('rounds'), list):
+                if state.get('status') == 'running':
+                    state['status'] = 'paused'
+                    state['message'] = 'The app restarted. Press Continue to carry on.'
+                self.state = state
+                return
+
+    # ----- views -----
+    def view(self):
+        with self.lock:
+            return copy.deepcopy(self.state)
+
+    def _key(self, seed):
+        return next((p['key'] for p in self.state['participants'] if p['seed'] == seed), None)
+
+    def brief(self):
+        with self.lock:
+            if not self.state:
+                return None
+            current = None
+            for rnd in self.state['rounds']:
+                for match in rnd:
+                    for game in match['games']:
+                        if game['result'] is None and game.get('label'):
+                            current = game['label']
+            return {'id': self.state['id'], 'name': self.state['name'], 'status': self.state['status'],
+                    'message': self.state['message'], 'current': current,
+                    'champion': self._key(self.state['champion']) if self.state['champion'] else None}
+
+    # ----- control -----
+    def start(self, values):
+        with self.lock:
+            if self.state and self.state['status'] == 'running':
+                raise ValueError('A tournament is already running. Pause or abandon it first.')
+            with self.arena.lock:
+                if self.arena.worker and self.arena.worker.is_alive():
+                    raise ValueError('Stop the current game before starting a tournament.')
+            raw = values.get('participants')
+            if not isinstance(raw, list) or not 2 <= len(raw) <= 16:
+                raise ValueError('Choose between 2 and 16 participants.')
+            participants, keys = [], set()
+            for seed, item in enumerate(raw, 1):
+                if not isinstance(item, dict):
+                    raise ValueError(f'Participant {seed} is invalid.')
+                model, effort = str(item.get('model', '')).strip(), item.get('effort', 'default')
+                if not model or len(model) > 200 or any(ord(c) < 32 for c in model):
+                    raise ValueError(f'Participant {seed} needs a model ID.')
+                if effort not in REASONING_EFFORTS:
+                    raise ValueError(f'Invalid reasoning effort for participant {seed}.')
+                key = model + (f' ({effort})' if effort != 'default' else '')
+                if key in keys:
+                    raise ValueError(f'{key} is listed twice.')
+                keys.add(key)
+                participants.append({'seed': seed, 'model': model, 'effort': effort, 'key': key})
+            per_match = values.get('games_per_match', 1)
+            if per_match not in (1, 2):
+                raise ValueError('games_per_match must be 1 or 2.')
+            settings = {k: values[k] for k in ('turn_seconds', 'max_tokens', 'max_moves', 'prompt_style',
+                                               'stream_reasoning') if k in values}
+            settings.setdefault('max_moves', 150)
+            probe = dict(settings, white=participants[0]['model'], black=participants[1]['model'], skip_model_check=True)
+            config, _ = self.arena._parse_config(probe)  # same checks as a game, including the API key
+            settings = {k: config[k] for k in ('turn_seconds', 'max_tokens', 'max_moves', 'prompt_style', 'stream_reasoning')}
+            if not self.arena.demo and values.get('skip_model_check') is not True:
+                for entry in participants:
+                    self.arena.catalog.check(entry['model'], f"participant {entry['seed']}")
+            size = 1 << (len(participants) - 1).bit_length()
+            positions = [seed if seed <= len(participants) else None for seed in bracket_positions(size)]
+            rounds, matches = [], size // 2
+            while matches >= 1:
+                rounds.append([{'id': f'R{len(rounds) + 1}M{i + 1}', 'label': match_label(matches, i),
+                                'a': positions[2 * i] if not rounds else None,
+                                'b': positions[2 * i + 1] if not rounds else None,
+                                'games': [], 'score': None, 'winner': None} for i in range(matches)])
+                matches //= 2
+            name = str(values.get('name') or '').strip()[:60] or f'Knockout of {len(participants)}'
+            self.state = {'id': datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(3),
+                          'name': name, 'status': 'running', 'message': '', 'games_per_match': per_match,
+                          'settings': settings, 'participants': participants, 'rounds': rounds, 'champion': None}
+            for index, match in enumerate(rounds[0]):
+                if match['a'] is None or match['b'] is None:  # bye for a top seed
+                    self._set_winner(0, index, match['a'] or match['b'])
+            self._save()
+            self._spawn()
+
+    def pause(self):
+        with self.lock:
+            if not self.state or self.state['status'] != 'running':
+                raise ValueError('No tournament is running.')
+            self.state['status'] = 'paused'
+            self.state['message'] = 'Paused. The current game is played to the end first.'
+            self._save()
+
+    def resume(self):
+        with self.lock:
+            if not self.state or self.state['status'] != 'paused':
+                raise ValueError('There is no paused tournament to continue.')
+            if not (self.runner and self.runner.is_alive()):
+                with self.arena.lock:
+                    if self.arena.worker and self.arena.worker.is_alive():
+                        raise ValueError('Stop the current game before continuing the tournament.')
+            self.state['status'], self.state['message'] = 'running', ''
+            self._save()
+            self._spawn()
+
+    def abandon(self):
+        with self.lock:
+            if not self.state or self.state['status'] in ('finished', 'abandoned'):
+                raise ValueError('No tournament to abandon.')
+            playing = self.runner and self.runner.is_alive()
+            self.state['status'], self.state['message'] = 'abandoned', 'Abandoned.'
+            self._save()
+        if playing:
+            self.arena.stop()
+
+    # ----- bracket logic -----
+    def _set_winner(self, r, i, seed):
+        rounds = self.state['rounds']
+        rounds[r][i]['winner'] = seed
+        if r + 1 < len(rounds):
+            rounds[r + 1][i // 2]['a' if i % 2 == 0 else 'b'] = seed
+        else:
+            self.state['champion'] = seed
+
+    def _next_job(self):
+        """(round, match, game) to play next, creating the game entry if needed; None when done."""
+        for r, rnd in enumerate(self.state['rounds']):
+            for i, match in enumerate(rnd):
+                if match['winner'] is not None or match['a'] is None or match['b'] is None:
+                    continue
+                for game in match['games']:
+                    if game['result'] is None:
+                        return r, i, game
+                regular = [g for g in match['games'] if not g['armageddon']]
+                if len(regular) < self.state['games_per_match']:
+                    first = len(regular) % 2 == 0
+                    white, black = (match['a'], match['b']) if first else (match['b'], match['a'])
+                    game = {'white': white, 'black': black, 'armageddon': False,
+                            'label': f"{match['label']} · Game {len(regular) + 1}"}
+                else:  # tied: Armageddon, the lower seed (higher number) plays Black with draw odds
+                    white, black = sorted((match['a'], match['b']))
+                    game = {'white': white, 'black': black, 'armageddon': True, 'label': f"{match['label']} · Armageddon"}
+                game.update({'game_id': None, 'result': None, 'note': ''})
+                match['games'].append(game)
+                return r, i, game
+        return None
+
+    def _decide(self, r, i):
+        match = self.state['rounds'][r][i]
+        a, b = match['a'], match['b']
+        regular = [g for g in match['games'] if not g['armageddon'] and g['result']]
+        if len(regular) < self.state['games_per_match']:
+            return
+        points = {a: 0.0, b: 0.0}
+        for game in regular:
+            white_points = WHITE_SCORE[game['result']]
+            points[game['white']] += white_points
+            points[game['black']] += 1 - white_points
+        match['score'] = [points[a], points[b]]
+        armageddon = [g for g in match['games'] if g['armageddon'] and g['result']]
+        if armageddon:
+            game = armageddon[-1]
+            self._set_winner(r, i, game['white'] if game['result'] == '1-0' else game['black'])
+        elif points[a] != points[b]:
+            self._set_winner(r, i, a if points[a] > points[b] else b)
+
+    def _apply(self, r, i, game, record):
+        """Record a finished game, or pause the tournament when it ended without a result."""
+        state = self.state
+        if record['status'] == 'finished' and record['result'] in WHITE_SCORE:
+            game['result'], game['note'] = record['result'], record['reason']
+        elif record['status'] == 'interrupted' and record.get('end_kind') == 'cap':
+            game['result'], game['note'] = '1/2-1/2', 'Move cap reached; counted as a draw.'
+        else:
+            if state['status'] != 'abandoned':
+                state['status'] = 'paused'
+                state['message'] = (f"{game['label']} was {record['status']}: {record['reason']} "
+                                    'Fix the cause, then press Continue to resume that game.')
+            self._save()
+            return
+        self._decide(r, i)
+        self._save()
+
+    def _game_values(self, game):
+        seeds = {p['seed']: p for p in self.state['participants']}
+        white, black = seeds[game['white']], seeds[game['black']]
+        return dict(self.state['settings'], white_player='llm', black_player='llm',
+                    white=white['model'], white_reasoning=white['effort'],
+                    black=black['model'], black_reasoning=black['effort'], takebacks=False,
+                    skip_model_check=True, event=f"{self.state['name']} · {game['label']}"[:120])
+
+    # ----- runner -----
+    def _spawn(self):
+        if not (self.runner and self.runner.is_alive()):
+            self.runner = threading.Thread(target=self._run, daemon=True)
+            self.runner.start()
+
+    def _run(self):
+        while True:
+            with self.lock:
+                state = self.state
+                if not state or state['status'] != 'running':
+                    return
+                job = self._next_job()
+                if job is None:
+                    if state['champion'] is not None:
+                        state['status'] = 'finished'
+                        state['message'] = f"{self._key(state['champion'])} wins {state['name']}."
+                    else:
+                        state['status'], state['message'] = 'paused', 'The bracket has no playable match.'
+                    self._save()
+                    return
+                r, i, game = job
+                game_id = game['game_id']
+                values = None if game_id else self._game_values(game)
+                self._save()
+            try:
+                if game_id:
+                    self.arena.resume(game_id)
+                else:
+                    self.arena.start(values)
+                    with self.lock:
+                        game['game_id'] = self.arena.game_id
+                        self._save()
+            except ValueError as exc:
+                with self.lock:
+                    finished = None
+                    if game_id:
+                        try:
+                            finished = self.arena.library.load(game_id)
+                        except ValueError:
+                            pass
+                    if finished and finished.get('status') == 'finished':
+                        self._apply(r, i, game, finished)  # it ended before the app could record it
+                        continue
+                    if state['status'] == 'running':
+                        state['status'], state['message'] = 'paused', f'Could not start {game["label"]}: {exc}'
+                        self._save()
+                    return
+            while True:
+                worker = self.arena.worker
+                if worker is None or not worker.is_alive():
+                    break
+                worker.join(.25)
+            with self.lock:
+                with self.arena.lock:
+                    record = {'id': self.arena.game_id, 'status': self.arena.status, 'result': self.arena.result,
+                              'end_kind': self.arena.end_kind, 'reason': self.arena.reason}
+                if record['id'] != game['game_id']:
+                    state['status'], state['message'] = 'paused', 'Another game replaced the tournament game.'
+                    self._save()
+                    return
+                self._apply(r, i, game, record)
 
 
 HTML = r'''<!doctype html>
@@ -1872,6 +2180,8 @@ def make_handler(arena, token):
                     return self.send(200, arena.library.load(path[len('/api/games/'):]))
                 if path == '/api/leaderboard':
                     return self.send(200, {'players': leaderboard(arena.library.summaries())})
+                if path == '/api/tournament':
+                    return self.send(200, {'tournament': arena.tournament.view()})
                 if path == '/api/reasoning':
                     try:
                         ply = int(parse_qs(urlparse(self.path).query).get('ply', [''])[0])
@@ -1942,6 +2252,14 @@ def make_handler(arena, token):
                     arena.answer_draw(body.get('action'))
                 elif self.path == '/api/resign':
                     arena.resign()
+                elif self.path == '/api/tournament/start':
+                    arena.tournament.start(body)
+                elif self.path == '/api/tournament/pause':
+                    arena.tournament.pause()
+                elif self.path == '/api/tournament/continue':
+                    arena.tournament.resume()
+                elif self.path == '/api/tournament/abandon':
+                    arena.tournament.abandon()
                 elif self.path == '/api/resume':
                     arena.resume(body.get('id'))
                 else:
