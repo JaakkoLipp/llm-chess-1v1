@@ -28,6 +28,7 @@ the remote provider may still finish/bill an already submitted request.
 import argparse
 import copy
 from datetime import datetime, timezone
+import difflib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -52,9 +53,14 @@ except ImportError:
 
 
 class ApiError(Exception):
-    def __init__(self, message, retryable=False):
+    def __init__(self, message, retryable=False, retry_after=None):
         super().__init__(message)
         self.retryable = retryable
+        self.retry_after = retry_after  # seconds the provider asked us to wait, if any
+
+
+class UnknownModel(ValueError):
+    """A model ID that the OpenRouter catalog does not list."""
 
 
 class Cancelled(Exception):
@@ -67,6 +73,14 @@ class TurnAbandoned(Exception):
 
 APP_VERSION = '1.3.0'
 REASONING_EFFORTS = ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+PROMPT_STYLES = ('classic', 'rich')
+# Final (non-retryable) OpenRouter statuses and what the user should do about them.
+OPENROUTER_FINAL = {
+    401: 'OpenRouter rejected the API key (401). Enter a valid key.',
+    402: 'Not enough OpenRouter credits (402). Add credits, then start a new game.',
+    403: 'OpenRouter blocked the request (403: moderation, guardrail or permissions).',
+    404: 'Model not found on OpenRouter (404). Check the model ID.',
+}
 PLAYER_TYPES = ('llm', 'human')
 HUMAN_LABEL = 'Human'
 SIDES = ('white', 'black')
@@ -75,10 +89,14 @@ SIDES = ('white', 'black')
 def provider_error_detail(raw):
     """Return a bounded, redacted provider message, never a raw response dump."""
     try:
-        error = json.loads(raw).get('error', {})
-        detail = error.get('message', '') if isinstance(error, dict) else ''
+        return redact_detail(json.loads(raw).get('error', {}))
     except (ValueError, AttributeError, TypeError):
         return ''
+
+
+def redact_detail(error):
+    """Bounded, redacted text of an OpenRouter {"message": ...} error object."""
+    detail = error.get('message', '') if isinstance(error, dict) else ''
     if not isinstance(detail, str):
         return ''
     key = os.environ.get('OPENROUTER_API_KEY', '')
@@ -110,12 +128,55 @@ class RequestControl:
             connection.close()
 
 
-def build_prompt(board, history, feedback, situation):
+def board_diagram(board):
+    """Plain-text board, White at the bottom; uppercase = White."""
+    rows = []
+    for rank in range(7, -1, -1):
+        cells = [board.piece_at(chess.square(file, rank)) for file in range(8)]
+        rows.append(f'{rank + 1} | ' + ' '.join(piece.symbol() if piece else '.' for piece in cells))
+    return '\n'.join(rows + ['    ' + '-' * 15, '    a b c d e f g h'])
+
+
+def draw_lines(situation):
+    lines = []
+    if situation.get('opponent_human'):
+        lines.append('Your opponent is a human. You may offer a draw by adding "offer_draw": true, '
+                     'for example {"move":"e2e4","offer_draw":true}.')
+    if situation.get('draw_offered'):
+        lines.append('Your opponent has offered a draw. To accept, reply only {"draw":"accept"}. '
+                     'To decline, reply with your move as usual.')
+    return lines
+
+
+def build_rich_prompt(board, situation):
+    color = 'White' if board.turn else 'Black'
+    opponent = 'a human player' if situation.get('opponent_human') else 'another AI model'
+    lines = [f'You are playing chess as {color} against {opponent}. It is your move.',
+             '', 'Board (uppercase = White, lowercase = Black):', board_diagram(board), '',
+             f'FEN: {board.fen()}',
+             'Game so far (PGN): ' + (board.root().variation_san(board.move_stack) if board.move_stack else 'none yet')]
+    if board.move_stack:
+        before = board.copy()
+        last = before.pop()
+        lines.append(f"Last move: {'Black' if board.turn else 'White'} played {before.san(last)}.")
+    if board.is_check():
+        lines.append('You are in check.')
+    lines += [f'Legal moves (UCI): {", ".join(m.uci() for m in board.legal_moves)}', '',
+              'Choose the strongest legal move. Reply only with a JSON object such as {"move":"e2e4"}, '
+              'using a UCI move from the list (with a promotion letter such as e7e8q when promoting).']
+    return '\n'.join(lines)
+
+
+def build_prompt(board, history, feedback, situation, style='classic'):
     """The move request sent to an LLM.
 
-    situation: {'opponent_human': bool, 'draw_offered': bool}. With both False the
-    text is exactly the v1.2 prompt, so LLM-vs-LLM games stay comparable.
+    situation: {'opponent_human': bool, 'draw_offered': bool}. The 'classic' style
+    with both False is exactly the v1.2 prompt, so LLM-vs-LLM games stay comparable.
+    'rich' adds a board diagram, numbered PGN history and the last move.
     """
+    if style == 'rich':
+        prompt = '\n'.join([build_rich_prompt(board, situation)] + draw_lines(situation))
+        return prompt + ('\nPrevious attempt failed: ' + feedback if feedback else '')
     color = 'White' if board.turn else 'Black'
     prompt = (
         f'You are playing {color}. Choose the strongest legal chess move.\n'
@@ -136,8 +197,43 @@ def build_prompt(board, history, feedback, situation):
     return prompt
 
 
+def parse_retry_after(value):
+    """Seconds from a Retry-After header (numeric form only), capped at 60."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return min(60.0, seconds) if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def openrouter_result(status, raw, retry_after, model):
+    """Map an OpenRouter HTTP response to a provider result, or raise ApiError."""
+    if status != 200:
+        detail = provider_error_detail(raw)
+        retryable = status in (408, 429) or status >= 500
+        message = OPENROUTER_FINAL.get(status, f'OpenRouter HTTP {status}')
+        raise ApiError(message + (': ' + detail if detail else ''), retryable,
+                       retry_after if retryable else None)
+    data = json.loads(raw)
+    if data.get('error'):
+        detail = redact_detail(data['error'])
+        raise ApiError('OpenRouter returned an error' + (': ' + detail if detail else '.'), True)
+    try:
+        choice = data['choices'][0]
+        if choice.get('error'):
+            # Documented: a provider can fail mid-generation and still answer HTTP 200.
+            detail = redact_detail(choice['error'])
+            raise ApiError('The model failed mid-generation' + (': ' + detail if detail else '.'), True)
+        content = choice['message']['content']
+    except (KeyError, IndexError, TypeError, AttributeError):
+        raise ApiError('OpenRouter returned no completion.', True)
+    return {'content': content or '', 'usage': data.get('usage') or {},
+            'finish_reason': choice.get('finish_reason'),
+            'model': data.get('model', model), 'id': data.get('id')}
+
+
 def openrouter(config, board, history, feedback, remaining, control, situation):
-    prompt = build_prompt(board, history, feedback, situation)
+    prompt = build_prompt(board, history, feedback, situation, config.get('prompt_style', 'classic'))
     payload = {
         'model': config['white'] if board.turn else config['black'],
         'messages': [{'role': 'user', 'content': prompt}],
@@ -159,21 +255,8 @@ def openrouter(config, board, history, feedback, remaining, control, situation):
         raw = response.read(2_000_001)
         if len(raw) > 2_000_000:
             raise ApiError('Provider response exceeded 2 MB.')
-        if response.status != 200:
-            detail = provider_error_detail(raw)
-            message = f'OpenRouter HTTP {response.status}' + (': ' + detail if detail else '')
-            raise ApiError(message, response.status in (408, 429) or response.status >= 500)
-        data = json.loads(raw)
-        if data.get('error'):
-            raise ApiError('OpenRouter returned an error response.', True)
-        try:
-            choice = data['choices'][0]
-            content = choice['message']['content']
-        except (KeyError, IndexError, TypeError):
-            raise ApiError('OpenRouter returned no completion.', True)
-        return {'content': content or '', 'usage': data.get('usage', {}),
-                'finish_reason': choice.get('finish_reason'),
-                'model': data.get('model', payload['model']), 'id': data.get('id')}
+        return openrouter_result(response.status, raw, parse_retry_after(response.getheader('Retry-After')),
+                                 payload['model'])
     except (OSError, http.client.HTTPException, ValueError) as exc:
         raise ApiError(f'Transport/response error: {type(exc).__name__}', True) from exc
     finally:
@@ -261,12 +344,107 @@ def response_move(response, board):
         return parse_move(content, board)
     except ValueError:
         if truncated:
-            raise ApiError('Token limit reached before a complete move was returned. '
+            usage = response.get('usage') or {}
+            details = usage.get('completion_tokens_details') or {}
+            spent = ''
+            if isinstance(usage.get('completion_tokens'), int):
+                reasoning = details.get('reasoning_tokens') if isinstance(details, dict) else None
+                spent = (f' ({reasoning} of {usage["completion_tokens"]} completion tokens went to reasoning)'
+                         if isinstance(reasoning, int) else f' ({usage["completion_tokens"]} completion tokens)')
+            raise ApiError('Token limit reached before a complete move was returned' + spent + '. '
                            'Increase Tokens / request or lower reasoning effort.')
         if not isinstance(content, str) or not content.strip():
             raise ApiError('Model returned no move text. Try a larger token budget or lower '
                            'reasoning effort; see finish_reason and usage in request details.')
         raise
+
+
+def fetch_openrouter_models():
+    """GET the public OpenRouter model list (no API key needed)."""
+    connection = http.client.HTTPSConnection('openrouter.ai', timeout=10)
+    try:
+        connection.request('GET', '/api/v1/models', headers={'X-Title': 'Local LLM Chess'})
+        response = connection.getresponse()
+        raw = response.read(40_000_001)
+        if response.status != 200 or len(raw) > 40_000_000:
+            raise OSError(f'HTTP {response.status}')
+        return json.loads(raw)
+    finally:
+        connection.close()
+
+
+def per_million(value):
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(price * 1_000_000, 4) if math.isfinite(price) and price >= 0 else None
+
+
+def parse_catalog(data):
+    """{id: info} from the /models payload; tolerant of missing or odd fields."""
+    models = {}
+    for item in (data.get('data') if isinstance(data, dict) else None) or []:
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not item['id'].strip():
+            continue
+        pricing = item.get('pricing') if isinstance(item.get('pricing'), dict) else {}
+        reasoning = item.get('reasoning') if isinstance(item.get('reasoning'), dict) else {}
+        params = item.get('supported_parameters') if isinstance(item.get('supported_parameters'), list) else []
+        efforts = reasoning.get('supported_efforts')
+        efforts = [e for e in efforts if e in REASONING_EFFORTS] if isinstance(efforts, list) else None
+        context = item.get('context_length')
+        models[item['id']] = {
+            'id': item['id'], 'name': str(item.get('name') or item['id'])[:120],
+            'prompt_per_m': per_million(pricing.get('prompt')),
+            'completion_per_m': per_million(pricing.get('completion')),
+            'context': context if isinstance(context, int) else None,
+            'reasoning': bool(efforts) or 'reasoning' in params, 'efforts': efforts or None}
+    return models
+
+
+class ModelCatalog:
+    """Cached OpenRouter model list: validation, autocomplete and capability hints."""
+    TTL, RETRY_AFTER_FAILURE = 3600, 60
+
+    def __init__(self, fetch=fetch_openrouter_models):
+        self.fetch = fetch
+        self.lock = threading.Lock()
+        self.models = None
+        self.loaded_at = self.failed_at = None
+        self.error = None
+
+    def get(self):
+        """(sorted model list or None, error text or None). Never raises."""
+        now = time.monotonic()
+        with self.lock:
+            fresh = self.models is not None and now - self.loaded_at < self.TTL
+            failed_recently = self.failed_at is not None and now - self.failed_at < self.RETRY_AFTER_FAILURE
+            if fresh or failed_recently:
+                return self._listing(), self.error
+        try:
+            models = parse_catalog(self.fetch())
+            if not models:
+                raise ValueError('empty model list')
+        except Exception as exc:  # network, HTTP, JSON: the catalog is optional
+            with self.lock:
+                self.failed_at, self.error = time.monotonic(), f'Model list unavailable ({type(exc).__name__}).'
+                return self._listing(), self.error
+        with self.lock:
+            self.models, self.loaded_at, self.failed_at, self.error = models, time.monotonic(), None, None
+            return self._listing(), None
+
+    def _listing(self):
+        return [self.models[key] for key in sorted(self.models)] if self.models else None
+
+    def check(self, model_id, side):
+        """Raise UnknownModel if a loaded catalog lacks this ID (or its base before ':')."""
+        with self.lock:
+            models = self.models
+        if not models or model_id in models or model_id.split(':')[0] in models:
+            return
+        close = difflib.get_close_matches(model_id, list(models), n=3, cutoff=.6)
+        raise UnknownModel(f'Unknown {side} model "{model_id}".' + (f' Did you mean: {", ".join(close)}?' if close else '')
+                           + ' If the ID is right, choose Start anyway.')
 
 
 def json_objects(content):
@@ -320,10 +498,11 @@ def response_reply(response, board, situation):
 
 
 class Arena:
-    def __init__(self, directory, provider=openrouter, demo=False):
+    def __init__(self, directory, provider=openrouter, demo=False, catalog=None):
         self.directory = Path(directory)
         self.provider = provider
         self.demo = demo
+        self.catalog = catalog or ModelCatalog()
         self.lock = threading.RLock()
         # Wakes the worker while it waits for a human move, resignation or stop.
         self.turn_changed = threading.Condition(self.lock)
@@ -395,12 +574,21 @@ class Arena:
             if not isinstance(takebacks, bool):
                 raise ValueError('Invalid takebacks setting; use true or false.')
             config['takebacks'] = takebacks
+            style = values.get('prompt_style', 'classic')
+            if style not in PROMPT_STYLES:
+                raise ValueError('Invalid prompt style; use classic or rich.')
+            config['prompt_style'] = style
+            board, config['start_fen'] = self._start_board(values.get('start_fen'))
+            if not self.demo and values.get('skip_model_check') is not True:
+                for side in SIDES:
+                    if config[side + '_player'] == 'llm':
+                        self.catalog.check(config[side], side)
             needs_key = any(config[side + '_player'] == 'llm' for side in SIDES)
             if (needs_key and not self.demo and self.provider is openrouter
                     and not os.environ.get('OPENROUTER_API_KEY', '').strip()):
                 raise ValueError('Add your OpenRouter API key above before starting a match with an LLM.')
             self.directory.mkdir(parents=True, exist_ok=True)
-            self.board = chess.Board()
+            self.board = board
             self.config = config
             self.game_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(3)
             self.moves, self.attempts, self.takebacks = [], [], []
@@ -417,6 +605,44 @@ class Arena:
                 raise ValueError(self.reason + ' Check the data directory permissions.')
             self.worker = threading.Thread(target=self._run_guarded, daemon=True)
             self.worker.start()
+
+    @staticmethod
+    def _start_board(fen):
+        """(board, normalized FEN or None) for an optional custom start position."""
+        if fen in (None, ''):
+            return chess.Board(), None
+        if not isinstance(fen, str) or len(fen) > 100:
+            raise ValueError('Start position is not a valid FEN.')
+        try:
+            board = chess.Board(' '.join(fen.split()))
+        except ValueError:
+            raise ValueError('Start position is not a valid FEN.') from None
+        if not board.is_valid():
+            raise ValueError('Start position is not a legal chess position (check kings, pawns and castling rights).')
+        if board.is_game_over():
+            raise ValueError('Start position is already over (checkmate, stalemate or insufficient material).')
+        return board, board.fen()
+
+    def usage_totals(self):
+        """Tokens and cost per side over every billed attempt, including invalid replies."""
+        totals = {side: {'requests': 0, 'prompt_tokens': 0, 'completion_tokens': 0,
+                         'reasoning_tokens': 0, 'cost': 0.0} for side in ('White', 'Black')}
+        for attempt in self.attempts:
+            usage = (attempt.get('response') or {}).get('usage')
+            if attempt.get('side') not in totals or not isinstance(usage, dict) or not usage:
+                continue
+            total = totals[attempt['side']]
+            total['requests'] += 1
+            details = usage.get('completion_tokens_details')
+            values = {'prompt_tokens': usage.get('prompt_tokens'), 'completion_tokens': usage.get('completion_tokens'),
+                      'reasoning_tokens': details.get('reasoning_tokens') if isinstance(details, dict) else None}
+            for key, value in values.items():
+                if isinstance(value, int) and value >= 0:
+                    total[key] += value
+            cost = usage.get('cost')
+            if isinstance(cost, (int, float)) and math.isfinite(cost) and cost >= 0:
+                total['cost'] = round(total['cost'] + cost, 8)
+        return totals
 
     def stop(self):
         with self.lock:
@@ -688,7 +914,7 @@ class Arena:
             for attempt in range(1, 4):
                 response, failure, move = {}, None, None
                 accepted, offered = False, False
-                api_failure, api_retryable = False, False
+                api_failure, api_retryable, retry_after = False, False, None
                 attempt_started = time.monotonic()
                 try:
                     response = self._request(board, history, feedback, deadline, situation, cancel)
@@ -703,7 +929,7 @@ class Arena:
                     failure = str(exc)
                 except ApiError as exc:
                     failure = str(exc)
-                    api_retryable = exc.retryable
+                    api_retryable, retry_after = exc.retryable, exc.retry_after
                     api_failure = True
                 with self.lock:
                     if self.stop_event.is_set() or self.status != 'running':
@@ -745,10 +971,13 @@ class Arena:
                     self._save()
                 # Backoff counts against the same turn deadline.
                 if is_api:
-                    self.stop_event.wait(min(.5 * attempt, max(0, deadline - time.monotonic())))
+                    wait = max(.5 * attempt, retry_after or 0)
+                    self.stop_event.wait(min(wait, max(0, deadline - time.monotonic())))
 
     def pgn(self):
         game = chess.pgn.Game()
+        if self.config.get('start_fen'):
+            game.setup(chess.Board(self.config['start_fen']))
         game.headers.update({'Event': 'Local LLM Chess' + (' (demo)' if self.demo else ''),
                              'Site': 'Local', 'Date': datetime.now().strftime('%Y.%m.%d'),
                              'White': self.config.get('white', '?'), 'Black': self.config.get('black', '?'),
@@ -780,7 +1009,7 @@ class Arena:
         return {'app_version': APP_VERSION, 'id': self.game_id, 'demo': self.demo, 'config': self.config,
                 'status': self.status, 'result': self.result, 'reason': self.reason,
                 'fen': self.board.fen(), 'moves': self.moves, 'attempts': self.attempts,
-                'takebacks': self.takebacks}
+                'takebacks': self.takebacks, 'usage_totals': self.usage_totals()}
 
     def _save(self):
         if not self.game_id:
@@ -966,6 +1195,13 @@ def make_handler(arena, token):
                 return
             if path == '/api/state':
                 return self.send(200, arena.snapshot())
+            if path == '/api/models':
+                if arena.demo:
+                    return self.send(200, {'models': [{'id': 'demo/random-legal', 'name': 'Demo random mover',
+                                                       'prompt_per_m': 0, 'completion_per_m': 0, 'context': None,
+                                                       'reasoning': False, 'efforts': None}], 'error': None})
+                models, error = arena.catalog.get()
+                return self.send(200, {'models': models or [], 'error': error})
             with arena.lock:
                 if path == '/api/export/pgn':
                     return self.send(200, arena.pgn(), 'application/x-chess-pgn; charset=utf-8')
@@ -1001,6 +1237,8 @@ def make_handler(arena, token):
                 else:
                     return self.send(404, {'error': 'Not found'})
                 self.send(200, {'ok': True})
+            except UnknownModel as exc:
+                self.send(400, {'error': str(exc), 'code': 'unknown_model'})
             except (ValueError, OSError) as exc:
                 self.send(400, {'error': str(exc)})
 
