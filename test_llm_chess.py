@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 import chess
 import chess.engine
@@ -87,6 +88,9 @@ class ArenaTestCase(unittest.TestCase):
         arena.stop()
         if arena.worker:
             arena.worker.join(2)
+        runner = arena.tournament.runner  # it may still save the tournament file after the game ends
+        if runner:
+            runner.join(3)
 
     def wait_finished(self, arena, timeout=5.0):
         wait_for(lambda: arena.status != 'running' and not arena.worker.is_alive(), timeout,
@@ -1284,7 +1288,7 @@ class EvalTests(ArenaTestCase):
         self.wait_human_turn(arena, 0)
         arena.human_move('e4')
         wait_for(lambda: 'eval' in arena.moves[0], message='move eval never stored')
-        self.assertEqual(arena.moves[0]['eval'], {'cp': 120, 'mate': None})
+        self.assertEqual(arena.moves[0]['eval'], {'cp': 120, 'mate': None, 'white_win': 60.9})
         wait_for(lambda: self.saved_record(arena)['moves'][0].get('eval') is not None)
         state = arena.snapshot()
         self.assertEqual((state['eval']['label'], state['engine']['available']), ('+1.2', True))
@@ -1642,6 +1646,306 @@ class CliProviderTests(ArenaTestCase):
         self.assertIn('claude-cli/opus', ids)
         self.assertFalse(any(i.startswith('codex-cli/') for i in ids))
         self.assertTrue(all(m['subscription'] for m in router.models()))
+
+
+def reviewed_record(evals, start_eval=None, sans=('e4', 'e5', 'Qh5', 'Nc6', 'Bc4', 'Nf6', 'Qxf7#'), start_fen=None):
+    board = chess.Board(start_fen) if start_fen else chess.Board()
+    moves = []
+    for i, san in enumerate(sans):
+        side = 'White' if board.turn else 'Black'
+        move = board.parse_san(san)
+        board.push(move)
+        entry = {'ply': i + 1, 'side': side, 'player': 'llm', 'model': 'm/' + side.lower(), 'san': san,
+                 'uci': move.uci(), 'seconds': 1.0, 'fen': board.fen()}
+        if i < len(evals) and evals[i] is not None:
+            entry['eval'] = {'cp': evals[i], 'mate': None}
+        moves.append(entry)
+    record = {'id': '20261129T100000Z-00abcd', 'config': {'start_fen': start_fen, 'white_player': 'llm',
+                                                         'black_player': 'llm'}, 'moves': moves, 'attempts': []}
+    if start_eval is not None:
+        record['start_eval'] = {'cp': start_eval, 'mate': None}
+    return record
+
+
+class ReviewTests(ArenaTestCase):
+    def test_classification_and_accuracy(self):
+        record = reviewed_record([30, 400, -700, -700, -700, -700], start_eval=20)
+        calls = []
+        review = llm_chess.review_game(record, lambda fen: calls.append(fen))
+        marks = [m['mark'] for m in review['moves']]
+        self.assertEqual(marks[:3], ['', '?', '??'], 'equal, mistake (Black lets White win), blunder (White collapses)')
+        self.assertEqual(marks[-1], '', 'the mating move is never a mistake')
+        self.assertEqual(calls, [], 'stored evaluations and the finished position need no engine')
+        self.assertTrue(review['complete'])
+        white, black = review['sides']['White'], review['sides']['Black']
+        self.assertEqual((white['blunders'], black['mistakes']), (1, 1))
+        self.assertLess(white['accuracy'], 80)
+        self.assertGreater(white['acpl'], 100)
+        self.assertEqual(len(review['white_win']), 8)
+        self.assertEqual(review['white_win'][-1], 100.0)
+
+    def test_missing_evaluations_are_computed(self):
+        record = reviewed_record([30, None, 25], sans=('e4', 'e5', 'Nf3'))
+        asked = []
+
+        def evaluate(fen):
+            asked.append(fen)
+            return {'cp': 15, 'mate': None, 'white_win': 51.4, 'label': '+0.1'}
+        review = llm_chess.review_game(record, evaluate)
+        self.assertEqual(len(asked), 2, 'start position and the move without a stored evaluation')
+        self.assertTrue(review['complete'])
+        partial = llm_chess.review_game(reviewed_record([30, None, 25], sans=('e4', 'e5', 'Nf3')), lambda fen: None)
+        self.assertFalse(partial['complete'])
+        self.assertIsNone(partial['moves'][0]['mark'])
+
+    def test_review_endpoint_and_start_eval(self):
+        service = llm_chess.EvalService(factory=lambda: FakeEngine())
+        arena = Arena(self.tmp.name, ScriptedProvider([]), evaluator=service)
+        self.addCleanup(self._shutdown, arena)
+        arena.start(HOT_SEAT)
+        wait_for(lambda: arena.record().get('start_eval') is not None, message='start position evaluation not stored')
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        wait_for(lambda: arena.moves[0].get('eval', {}).get('white_win') is not None)
+        review = arena.review()
+        self.assertTrue(review['complete'])
+        self.assertEqual(review['moves'][0]['mark'], '')
+        self.assertEqual(self.saved_record(arena)['start_eval']['cp'], 120)
+        arena.stop()
+        arena.worker.join(2)
+        self.assertTrue(arena.review(arena.game_id)['complete'])
+        bare = self.make_arena(ScriptedProvider([]))
+        with self.assertRaisesRegex(ValueError, 'Stockfish'):
+            bare.review(arena.game_id)
+
+
+class FakeChatServer:
+    """OpenAI-compatible stand-in (local model server): records requests, serves /models and one reply."""
+
+    def __init__(self, test, reply=None, models=('llama3.2',), stream_chunks=None):
+        self.requests, outer = [], self
+
+        class Handler(llm_chess.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def respond(self, body, kind='application/json'):
+                data = body.encode()
+                self.send_response(200)
+                self.send_header('Content-Type', kind)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self.respond(json.dumps({'object': 'list', 'data': [{'id': m, 'object': 'model'} for m in models]}))
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                outer.requests.append({'path': self.path, 'auth': self.headers.get('Authorization'), 'body': body})
+                if body.get('stream') and stream_chunks:
+                    self.respond(''.join(stream_chunks), 'text/event-stream')
+                else:
+                    self.respond(json.dumps({'choices': [{'message': {'content': reply}, 'finish_reason': 'stop'}],
+                                             'usage': {'prompt_tokens': 50, 'completion_tokens': 9}}))
+
+        self.server = llm_chess.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': .05}, daemon=True).start()
+        test.addCleanup(self.server.server_close)
+        test.addCleanup(self.server.shutdown)
+        self.url = f'http://127.0.0.1:{self.server.server_port}/v1'
+
+
+class StructuredAndLocalTests(ArenaTestCase):
+    def structured_catalog(self):
+        data = {'data': [dict(CATALOG['data'][0], supported_parameters=['max_tokens', 'structured_outputs']),
+                         CATALOG['data'][1]]}
+        catalog = llm_chess.ModelCatalog(fetch=lambda: data)
+        catalog.get()
+        return catalog
+
+    def test_move_schema(self):
+        board = chess.Board()
+        schema = llm_chess.move_schema(board, {})
+        self.assertEqual(schema['properties']['move']['enum'], sorted(m.uci() for m in board.legal_moves))
+        self.assertEqual((schema['required'], schema['additionalProperties']), (['move'], False))
+        both = llm_chess.move_schema(board, {'opponent_human': True, 'draw_offered': True})
+        self.assertEqual(both['required'], ['move', 'offer_draw', 'draw'])
+        self.assertEqual(both['properties']['draw']['enum'], ['accept', 'decline'])
+        promo = llm_chess.move_schema(chess.Board('8/4P3/8/8/8/k7/8/K7 w - - 0 1'), {})
+        self.assertIn('e7e8q', promo['properties']['move']['enum'])
+
+    def test_structured_payload_only_for_supporting_models(self):
+        server = FakeOpenRouter(self, chunks=[json.dumps({'choices': [{'message': {
+            'content': '{"move":"e2e4","offer_draw":false}'}}]})])
+        arena = self.make_arena(llm_chess.openrouter)
+        arena.catalog = self.structured_catalog()
+        arena.start({'white': 'openai/gpt-x', 'black_player': 'human', 'constrain_moves': True})
+        self.wait_human_turn(arena, 1)
+        self.assertTrue(arena.config['white_structured'])
+        body = server.requests[0]
+        schema = body['response_format']['json_schema']
+        self.assertEqual((body['response_format']['type'], schema['strict']), ('json_schema', True))
+        self.assertEqual(len(schema['schema']['properties']['move']['enum']), 20)
+        self.assertIn('offer_draw', schema['schema']['properties'])
+        self.assertEqual(body['provider'], {'require_parameters': True})
+        arena.stop()
+        arena.worker.join(2)
+        server.requests.clear()
+        arena.start({'white': 'meta/llama:free', 'black_player': 'human', 'constrain_moves': True})
+        self.wait_human_turn(arena, 1)
+        self.assertFalse(arena.config['white_structured'])
+        self.assertNotIn('response_format', server.requests[0])
+        arena.stop()
+        arena.worker.join(2)
+        with self.assertRaisesRegex(ValueError, 'constrain_moves'):
+            arena.start(dict(HOT_SEAT, constrain_moves='yes'))
+
+    def test_legal_only_games_have_their_own_leaderboard_key(self):
+        record = {'id': '20261129T100000Z-0000aa', 'config': {'white': 'a/x', 'black': 'b/y', 'white_structured': True},
+                  'moves': [], 'attempts': []}
+        sides = llm_chess.summarize(record)['sides']
+        self.assertEqual((sides['White']['key'], sides['Black']['key']), ('a/x · legal-only', 'b/y'))
+
+    def test_local_model_routing_and_think_tags(self):
+        local = FakeChatServer(self, reply='<think>Center control matters.</think>{"move":"d2d4"}')
+        router = llm_chess.CliRouter({}, local_url=local.url)
+        arena = self.make_arena(router)
+        arena.start({'white': 'local/llama3.2', 'black_player': 'human', 'white_reasoning': 'low'})  # no key needed
+        self.wait_human_turn(arena, 1)
+        request = local.requests[0]
+        self.assertEqual((request['path'], request['auth'], request['body']['model']), ('/v1/chat/completions', None, 'llama3.2'))
+        self.assertEqual(request['body']['reasoning_effort'], 'low')
+        self.assertEqual(arena.moves[0]['san'], 'd4')
+        self.assertEqual(arena.moves[0]['reasoning'], 'Center control matters.')
+        self.assertIn('local/llama3.2', [m['id'] for m in router.models()])
+
+    def test_local_stream_think_tags_live(self):
+        chunks = sse({'choices': [{'delta': {'content': '<think>Weighing '}}]},
+                     {'choices': [{'delta': {'content': 'e4.</think>{"move":"e2e4"}'}, 'finish_reason': 'stop'}]}, '[DONE]')
+        local = FakeChatServer(self, stream_chunks=chunks)
+        control, seen = llm_chess.RequestControl(), []
+        control.on_progress = lambda reasoning, content: seen.append(reasoning)
+        router = llm_chess.CliRouter({}, local_url=local.url)
+        result = router({'white': 'local/qwen', 'black': 'x', 'max_tokens': 50, 'stream_reasoning': True},
+                        chess.Board(), [], '', 5, control, {})
+        self.assertEqual((result['content'], result['reasoning']), ('{"move":"e2e4"}', 'Weighing e4.'))
+        self.assertIn('Weighing', seen)
+
+    def test_local_models_listed_right_after_boot(self):
+        # Regression: a 0.0 'never fetched' stamp looked fresh while time.monotonic() < 60 (fresh CI runners).
+        local = FakeChatServer(self, reply='{"move":"e2e4"}')
+        router = llm_chess.CliRouter({}, local_url=local.url)
+        with unittest.mock.patch.object(llm_chess.time, 'monotonic', return_value=5.0):
+            self.assertEqual([m['id'] for m in router.models()], ['local/llama3.2'])
+
+    def test_local_server_down(self):
+        router = llm_chess.CliRouter({}, local_url='http://127.0.0.1:9/v1')
+        self.assertEqual(router.models(), [])
+        with self.assertRaisesRegex(llm_chess.ApiError, 'Local model server') as caught:
+            router({'white': 'local/x', 'black': 'y', 'max_tokens': 50}, chess.Board(), [], '', 2,
+                   llm_chess.RequestControl(), {})
+        self.assertTrue(caught.exception.retryable)
+
+
+CLOCK = {'time_control': 'clock', 'clock_seconds': 60, 'clock_increment': 2}
+
+
+class ClockTests(ArenaTestCase):
+    def test_clock_counts_down_and_adds_increment(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(dict(HOT_SEAT, **CLOCK))
+        self.wait_human_turn(arena, 0)
+        self.assertEqual(arena.snapshot()['clocks'], {'White': 60, 'Black': 60})
+        time.sleep(.3)
+        arena.human_move('e4')
+        white = arena.snapshot()['clocks']['White']
+        self.assertTrue(61 < white < 61.9, white)
+        self.wait_human_turn(arena, 1)
+        wait_for(lambda: (arena.snapshot()['remaining'] or 0) > 59, message='Black clock not armed')
+        self.assertIn('[TimeControl "60+2"]', self.saved_pgn(arena))
+        self.assertNotIn('HumanTimeControl', self.saved_pgn(arena))
+
+    def test_human_runs_out_of_game_time(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(dict(HUMAN_WHITE, time_control='clock', clock_seconds=1, clock_increment=0))
+        self.wait_finished(arena, timeout=4)
+        self.assertEqual((arena.result, arena.reason, arena.end_kind), ('0-1', 'White lost on time', 'time'))
+        self.assertEqual(arena.clocks['White'], 0)
+
+    def test_llm_deadline_is_its_clock(self):
+        arena = self.make_arena(ScriptedProvider(['e2e4'], delay=3))
+        started = time.monotonic()
+        arena.start({'white': 'test/w', 'black_player': 'human', 'turn_seconds': 120,
+                     'time_control': 'clock', 'clock_seconds': 1})
+        self.wait_finished(arena, timeout=4)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(arena.reason, 'White lost on time')
+
+    def test_resume_restores_clocks(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(dict(HOT_SEAT, **CLOCK))
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        arena.stop()
+        arena.worker.join(2)
+        saved = self.saved_record(arena)['clocks']
+        restarted = self.make_arena(ScriptedProvider([]))
+        restarted.resume(arena.game_id)
+        self.assertEqual(restarted.snapshot()['clocks'], saved)
+
+    def test_clock_settings_validated(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        for values, pattern in [(dict(HOT_SEAT, time_control='blitz'), 'time control'),
+                                (dict(HOT_SEAT, time_control='clock', clock_seconds=0), 'clock_seconds'),
+                                (dict(HOT_SEAT, time_control='clock', clock_increment=61), 'clock_increment')]:
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    arena.start(values)
+        arena.start(HOT_SEAT)
+        self.assertIsNone(arena.snapshot()['clocks'], 'per-move mode has no game clocks')
+
+
+class LeaderboardFilterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.library = llm_chess.GameLibrary(self.tmp.name)
+
+    def game(self, stamp, white, black, result, **config):
+        path = write_record(self.tmp.name, stamp, white, black, result)
+        with open(path, encoding='utf-8') as handle:
+            record = json.load(handle)
+        record['config'].update(config)
+        if config.pop('reviewed', False):
+            record.update(reviewed_record([30, 400, -700, -700, -700, -700], start_eval=20))
+            record['id'] = stamp
+            record['config'].update({'white': white, 'black': black, 'white_player': 'llm', 'black_player': 'llm'})
+        with open(path, 'w', encoding='utf-8') as handle:
+            json.dump(record, handle)
+
+    def test_filters_and_options(self):
+        self.game('20261101T100000Z-000001', 'a/x', 'b/y', '1-0', prompt_style='rich')
+        self.game('20261102T100000Z-000002', 'claude-cli/sonnet', 'a/x', '0-1', prompt_style='classic', event='Cup · Final · Game 1')
+        self.game('20261103T100000Z-000003', 'local/llama3.2', 'b/y', '1/2-1/2', prompt_style='rich')
+        summaries = self.library.summaries()
+        self.assertEqual(summaries[0]['sides']['White']['backend'], 'local')
+        rich = {p['key'] for p in llm_chess.leaderboard(summaries, style='rich')}
+        self.assertEqual(rich, {'a/x', 'b/y', 'local/llama3.2'})
+        cli = {p['key'] for p in llm_chess.leaderboard(summaries, backend='claude-cli')}
+        self.assertEqual(cli, {'claude-cli/sonnet', 'a/x'})
+        cup = {p['key'] for p in llm_chess.leaderboard(summaries, event='Cup')}
+        self.assertEqual(cup, {'claude-cli/sonnet', 'a/x'})
+        options = llm_chess.leaderboard_options(summaries)
+        self.assertEqual(options, {'styles': ['classic', 'rich'], 'backends': ['claude-cli', 'local', 'openrouter'],
+                                   'events': ['Cup']})
+
+    def test_accuracy_columns(self):
+        self.game('20261101T100000Z-000001', 'm/white', 'm/black', '1-0', reviewed=True)
+        board = {p['key']: p for p in llm_chess.leaderboard(self.library.summaries())}
+        self.assertLess(board['m/white']['accuracy'], 80)
+        self.assertEqual(board['m/white']['blunders_per_game'], 1.0)
+        self.assertEqual(board['m/black']['blunders_per_game'], 0.0)
 
 
 class HttpTests(ArenaTestCase):
