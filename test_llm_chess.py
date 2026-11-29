@@ -826,6 +826,232 @@ class StartFenTests(ArenaTestCase):
         self.assertEqual(arena.board.fen(), chess.STARTING_FEN)
 
 
+def key_error():
+    return llm_chess.ApiError('OpenRouter rejected the API key (401). Enter a valid key.', False)
+
+
+class ReopenTests(ArenaTestCase):
+    def test_end_kind_recorded(self):
+        cases = [(['f2f3', 'e7e5', 'g2g4', 'd8h4'], None, 'board'),
+                 (['e2e5'] * 3, None, 'invalid'),
+                 ([key_error()], None, 'error')]
+        for replies, extra, kind in cases:
+            with self.subTest(kind=kind):
+                arena = self.make_arena(ScriptedProvider(replies))
+                arena.start({'white': 'test/w', 'black': 'test/b'})
+                self.wait_finished(arena)
+                self.assertEqual(self.saved_record(arena)['end_kind'], kind)
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(HOT_SEAT)
+        self.wait_human_turn(arena, 0)
+        arena.resign()
+        self.assertEqual(arena.end_kind, 'resign')
+        arena.worker.join(2)
+        arena.start(HOT_SEAT)
+        self.wait_human_turn(arena, 0)
+        arena.stop()
+        self.assertEqual(arena.end_kind, 'stopped')
+
+    def test_takeback_after_mate_reopens(self):
+        arena = self.make_arena(ScriptedProvider(['e7e5', 'd8h4', 'd7d5']))
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('f3')
+        self.wait_human_turn(arena, 2)
+        arena.human_move('g4')
+        self.wait_finished(arena)
+        self.assertEqual((arena.result, arena.end_kind), ('0-1', 'board'))
+        self.assertTrue(arena.snapshot()['can_takeback'])
+        arena.takeback()
+        self.assertEqual((arena.status, arena.result, len(arena.moves)), ('running', '*', 2))
+        self.assertTrue(arena.worker.is_alive())
+        self.wait_human_turn(arena, 2)
+        arena.human_move('d4')
+        self.wait_human_turn(arena, 4)
+        self.assertEqual([m['san'] for m in arena.moves], ['f3', 'e5', 'd4', 'd5'])
+        self.assertEqual(self.saved_record(arena)['status'], 'running')
+
+    def test_takeback_after_end_only_for_board_endings(self):
+        arena = self.make_arena(ScriptedProvider(['e7e5']))
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        self.wait_human_turn(arena, 2)
+        arena.resign()
+        self.assertFalse(arena.snapshot()['can_takeback'])
+        with self.assertRaisesRegex(ValueError, 'No game is running'):
+            arena.takeback()
+        self.assertEqual(arena.status, 'finished')
+
+    def test_resume_current_interrupted_game(self):
+        provider = ScriptedProvider([key_error(), 'e7e5'])
+        arena = self.make_arena(provider)
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        self.wait_finished(arena)
+        self.assertEqual((arena.status, arena.end_kind), ('interrupted', 'error'))
+        game_id = arena.game_id
+        arena.resume()
+        self.assertEqual((arena.status, arena.game_id, arena.reason), ('running', game_id, 'Resumed'))
+        self.wait_human_turn(arena, 2)
+        self.assertEqual([m['san'] for m in arena.moves], ['e4', 'e5'])
+        self.assertEqual([a['kind'] for a in arena.attempts], ['api', 'ok'])
+
+    def test_resume_saved_game_by_id(self):
+        arena = self.make_arena(ScriptedProvider(['e7e5']))
+        arena.start(HUMAN_WHITE)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        self.wait_human_turn(arena, 2)
+        arena.stop()
+        game_id = arena.game_id
+        restarted = self.make_arena(ScriptedProvider(['b8c6']))
+        restarted.resume(game_id)
+        self.assertEqual(restarted.game_id, game_id)
+        self.wait_human_turn(restarted, 2)
+        restarted.human_move('Nf3')
+        self.wait_human_turn(restarted, 4)
+        self.assertEqual([m['san'] for m in self.saved_record(restarted)['moves']], ['e4', 'e5', 'Nf3', 'Nc6'])
+
+    def test_resume_validation(self):
+        arena = self.make_arena(ScriptedProvider([], delay=2))
+        with self.assertRaisesRegex(ValueError, 'no game to resume'):
+            arena.resume()
+        arena.start(HUMAN_WHITE)
+        with self.assertRaisesRegex(ValueError, 'Stop the current game'):
+            arena.resume()
+        arena.resign()
+        arena.worker.join(2)
+        with self.assertRaisesRegex(ValueError, 'Only stopped or interrupted'):
+            arena.resume()
+        with self.assertRaisesRegex(ValueError, 'Invalid game ID'):
+            arena.resume('../../etc/passwd')
+        with self.assertRaisesRegex(llm_chess.GameNotFound, 'not found'):
+            arena.resume('20260101T000000Z-abcdef')
+        demo = Arena(self.tmp.name, ScriptedProvider([]), demo=True)
+        arena.start(HOT_SEAT)
+        arena.stop()
+        arena.worker.join(2)
+        with self.assertRaisesRegex(ValueError, 'played in OpenRouter mode'):
+            demo.resume(arena.game_id)
+
+    def test_resume_rejects_tampered_moves(self):
+        arena = self.make_arena(ScriptedProvider([]))
+        arena.start(HOT_SEAT)
+        self.wait_human_turn(arena, 0)
+        arena.human_move('e4')
+        arena.stop()
+        path = os.path.join(self.tmp.name, arena.game_id + '.json')
+        record = self.saved_record(arena)
+        record['moves'][0]['uci'] = 'e2e5'
+        with open(path, 'w', encoding='utf-8') as handle:
+            json.dump(record, handle)
+        restarted = self.make_arena(ScriptedProvider([]))
+        with self.assertRaisesRegex(ValueError, 'corrupt'):
+            restarted.resume(arena.game_id)
+        self.assertIsNone(restarted.worker)
+
+    def test_attempt_kinds(self):
+        arena = self.make_arena(ScriptedProvider(['e2e5', llm_chess.ApiError('OpenRouter HTTP 503', True), 'e2e4']))
+        arena.start(HUMAN_BLACK)
+        self.wait_human_turn(arena, 1)
+        self.assertEqual([a['kind'] for a in arena.attempts], ['invalid', 'api', 'ok'])
+
+
+def write_record(directory, game_id, white, black, result, status='finished', demo=False,
+                 white_player='llm', black_player='llm', attempts=(), moves=(), white_reasoning='default'):
+    config = {'white': white, 'black': black, 'white_player': white_player, 'black_player': black_player,
+              'white_reasoning': white_reasoning, 'black_reasoning': 'default'}
+    record = {'app_version': '1.5.0', 'id': game_id, 'demo': demo, 'config': config, 'status': status,
+              'result': result, 'reason': 'test', 'fen': chess.STARTING_FEN, 'moves': list(moves),
+              'attempts': list(attempts), 'takebacks': []}
+    path = os.path.join(directory, game_id + '.json')
+    with open(path, 'w', encoding='utf-8') as handle:
+        json.dump(record, handle)
+    return path
+
+
+class LibraryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+        self.library = llm_chess.GameLibrary(self.dir)
+
+    def test_library_lists_newest_first(self):
+        for stamp in ('20261101T100000Z-000001', '20261103T100000Z-000003', '20261102T100000Z-000002'):
+            write_record(self.dir, stamp, 'a/x', 'b/y', '1-0')
+        with open(os.path.join(self.dir, 'notes.json'), 'w') as handle:
+            handle.write('{}')
+        games = self.library.summaries()
+        self.assertEqual([g['id'] for g in games],
+                         ['20261103T100000Z-000003', '20261102T100000Z-000002', '20261101T100000Z-000001'])
+        self.assertEqual(games[0]['date'], '2026-11-03 10:00')
+        self.assertEqual(games[0]['sides']['White']['key'], 'a/x')
+
+    def test_library_skips_corrupt(self):
+        write_record(self.dir, '20261101T100000Z-000001', 'a/x', 'b/y', '1-0')
+        with open(os.path.join(self.dir, '20261102T100000Z-000002.json'), 'w') as handle:
+            handle.write('not json')
+        with open(os.path.join(self.dir, '20261103T100000Z-000003.json'), 'w') as handle:
+            json.dump({'id': '20261103T100000Z-000003', 'config': {}, 'moves': 'oops'}, handle)
+        with open(os.path.join(self.dir, '20261104T100000Z-000004.json'), 'w') as handle:
+            json.dump({'id': '20261101T100000Z-000001', 'config': {}, 'moves': []}, handle)
+        self.assertEqual([g['id'] for g in self.library.summaries()], ['20261101T100000Z-000001'])
+
+    def test_library_rejects_bad_ids(self):
+        for bad in ('../secret', '20261101T100000Z-00000g', '', None, '20261101T100000Z-000001/../x'):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'Invalid game ID'):
+                    self.library.load(bad)
+
+    def test_library_cache_invalidates_on_change(self):
+        path = write_record(self.dir, '20261101T100000Z-000001', 'a/x', 'b/y', '1-0')
+        self.assertEqual(self.library.summaries()[0]['result'], '1-0')
+        write_record(self.dir, '20261101T100000Z-000001', 'a/x', 'b/y', '0-1')
+        stat = os.stat(path)
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+        self.assertEqual(self.library.summaries()[0]['result'], '0-1')
+
+    def test_leaderboard_elo_and_metrics(self):
+        ok = {'side': 'White', 'error': None, 'kind': 'ok', 'response': {'usage': {'cost': 0.01}}}
+        bad = {'side': 'White', 'error': 'e2e5 is illegal', 'kind': 'invalid', 'response': {'usage': {'cost': 0.01}}}
+        moves = [{'side': 'White', 'seconds': 2.0}, {'side': 'Black', 'seconds': 4.0}]
+        write_record(self.dir, '20261101T100000Z-000001', 'a/x', 'b/y', '1-0', attempts=[ok, bad], moves=moves)
+        write_record(self.dir, '20261102T100000Z-000002', 'a/x', 'b/y', '1-0', attempts=[ok], moves=moves)
+        write_record(self.dir, '20261103T100000Z-000003', 'b/y', 'a/x', '1/2-1/2')
+        write_record(self.dir, '20261104T100000Z-000004', 'a/x', 'b/y', '0-1', demo=True)
+        write_record(self.dir, '20261105T100000Z-000005', 'Human', 'Human', '1-0',
+                     white_player='human', black_player='human')
+        write_record(self.dir, '20261106T100000Z-000006', 'Human', 'a/x', '*', status='interrupted',
+                     white_player='human')
+        write_record(self.dir, '20261107T100000Z-000007', 'a/x', 'c/z', '1-0', white_reasoning='high')
+        board = {p['key']: p for p in llm_chess.leaderboard(self.library.summaries())}
+        self.assertEqual(set(board), {'a/x', 'b/y', 'Human', 'a/x (high)', 'c/z'})
+        a, b = board['a/x'], board['b/y']
+        self.assertEqual((a['rated'], a['wins'], a['draws'], a['losses']), (3, 2, 1, 0))
+        self.assertAlmostEqual(a['elo'], 1528, delta=1)
+        self.assertAlmostEqual(b['elo'], 1472, delta=1)
+        self.assertEqual(a['score'], 83.3)
+        self.assertEqual(a['invalid_rate'], 33.3)
+        self.assertEqual(a['games'], 4)
+        self.assertEqual(a['avg_cost'], 0.0075)
+        self.assertEqual(a['avg_move_seconds'], 2.0)
+        self.assertIsNone(board['Human']['elo'])
+        self.assertEqual(board['Human']['games'], 1)
+        self.assertEqual(list(board)[:2], ['a/x', 'a/x (high)'])
+
+    def test_leaderboard_classifies_legacy_attempts(self):
+        attempts = [{'side': 'White', 'error': None}, {'side': 'White', 'error': 'e2e5 is illegal in this position'},
+                    {'side': 'White', 'error': 'OpenRouter HTTP 429'}, {'side': 'White', 'error': 'Turn deadline exceeded'},
+                    {'side': 'White', 'error': 'Discarded: position changed by a takeback'}]
+        write_record(self.dir, '20261101T100000Z-000001', 'a/x', 'b/y', '1-0', attempts=attempts)
+        side = self.library.summaries()[0]['sides']['White']
+        self.assertEqual((side['ok'], side['invalid'], side['api'], side['timeout'], side['discarded']), (1, 1, 1, 1, 1))
+        self.assertEqual(llm_chess.leaderboard(self.library.summaries())[0]['invalid_rate'], 50.0)
+
+
 class HttpTests(ArenaTestCase):
     def setUp(self):
         super().setUp()
@@ -905,6 +1131,29 @@ class HttpTests(ArenaTestCase):
         status, data = self.call('POST', '/api/start', {'white': 'openai/gpt-y', 'black': 'openai/gpt-x'})
         self.assertEqual(status, 400)
         self.assertEqual(json.loads(data)['code'], 'unknown_model')
+
+    def test_http_library_endpoints(self):
+        self.call('POST', '/api/start', HOT_SEAT)
+        wait_for(lambda: self.arena.snapshot()['human_to_move'])
+        self.call('POST', '/api/move', {'move': 'e4'})
+        self.call('POST', '/api/resign', {})
+        game_id = self.arena.game_id
+        games = json.loads(self.call('GET', '/api/games')[1])['games']
+        self.assertEqual([g['id'] for g in games], [game_id])
+        status, data = self.call('GET', '/api/games/' + game_id)
+        self.assertEqual((status, json.loads(data)['moves'][0]['san']), (200, 'e4'))
+        self.assertEqual(self.call('GET', '/api/games/..%2Fsecret')[0], 400)
+        self.assertEqual(self.call('GET', '/api/games/20260101T000000Z-abcdef')[0], 404)
+        status, data = self.call('GET', '/api/board?fen=' + chess.STARTING_FEN.replace(' ', '%20')
+                                 + '&last=e2e4&orientation=black')
+        self.assertEqual(status, 200)
+        self.assertIn('<svg', json.loads(data)['svg'])
+        self.assertEqual(self.call('GET', '/api/board?fen=garbage')[0], 400)
+        self.assertEqual(self.call('GET', '/api/board?fen=' + chess.STARTING_FEN.replace(' ', '%20') + '&last=zz')[0], 400)
+        self.assertEqual(json.loads(self.call('GET', '/api/leaderboard')[1])['players'], [])
+        status, data = self.call('POST', '/api/resume', {'id': game_id})
+        self.assertEqual(status, 400)
+        self.assertIn('Only stopped or interrupted', json.loads(data)['error'])
 
     def test_http_models_demo(self):
         self.arena.demo = True
