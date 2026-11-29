@@ -14,7 +14,9 @@ human may offer or accept draws; LLM-vs-LLM prompts never mention draw offers.
 Model IDs are checked against OpenRouter's public model list before a game, each
 LLM's tokens and cost (credits) are shown live, and the "rich" prompt style adds a
 board diagram and numbered PGN ("classic" keeps the v1.0-v1.3 prompt). Games can
-start from any legal FEN position.
+start from any legal FEN position. The Library tab replays saved games and ranks
+players (Elo, invalid-reply rate, cost); stopped or interrupted games can be
+resumed, and a takeback can undo a checkmate or stalemate in games with a human.
 PGN and JSON records are saved after every move in ./chess_games (configurable).
 Keys entered in the UI are kept in server memory only, never in game files.
 The app binds only to the local machine.
@@ -79,7 +81,7 @@ class TurnAbandoned(Exception):
     """The position changed (takeback) while an LLM request was in flight."""
 
 
-APP_VERSION = '1.4.0'
+APP_VERSION = '1.5.0'
 REASONING_EFFORTS = ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 PROMPT_STYLES = ('classic', 'rich')
 GAME_ID_RE = re.compile(r'\d{8}T\d{6}Z-[0-9a-f]{6}')
@@ -796,7 +798,7 @@ class Arena:
         needs_key = any(config[side + '_player'] == 'llm' for side in SIDES)
         if (needs_key and not self.demo and self.provider is openrouter
                 and not os.environ.get('OPENROUTER_API_KEY', '').strip()):
-            raise ValueError('Add your OpenRouter API key above before starting a match with an LLM.')
+            raise ValueError('LLM players need an OpenRouter API key. Add it in the New game tab.')
         return config, board
 
     def _begin(self, config, board, game_id, moves=(), attempts=(), takebacks=(), reason='Game started'):
@@ -1294,7 +1296,7 @@ header{display:flex;justify-content:space-between;align-items:center;gap:12px;ma
 h1{font-size:21px;margin:0}h2{font-size:16px;margin:0}h3{font-size:12px;margin:0;letter-spacing:1px;text-transform:uppercase;color:var(--muted)}
 .tag{font-size:11px;color:var(--muted);border:1px solid var(--border);padding:5px 9px;border-radius:20px;white-space:nowrap}
 .layout{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(320px,1fr);gap:24px;align-items:start}
-.board-col{display:grid;gap:10px;width:100%;max-width:600px;justify-self:center}
+.board-col{display:grid;gap:10px;width:100%;max-width:600px;justify-self:center}.side-col{min-width:0}
 .panel{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:18px}
 .statusline{display:flex;align-items:baseline;gap:4px 10px;flex-wrap:wrap;min-height:26px}.statusline b{font-size:18px}.statusline span{color:var(--muted);font-size:14px}
 .pcard{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 12px;background:var(--panel);border:1px solid var(--border);border-radius:12px}
@@ -1329,6 +1331,11 @@ details.adv{margin-top:14px;border-top:1px solid var(--border);padding-top:12px}
 .promotion{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.promotion span{font-size:13px;color:var(--muted)}
 .offer{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 12px;border:1px solid var(--offer-border);background:var(--offer-bg);border-radius:10px}.offer span{flex:1 1 180px;font-size:14px;color:var(--offer-text)}
 .controls{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+.tabs{display:flex;gap:2px;margin-bottom:12px;border-bottom:1px solid var(--border)}.tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:8px 12px;color:var(--muted)}.tabs button[aria-selected=true]{color:var(--text);border-bottom-color:var(--accent);font-weight:600}
+.replaybar{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.replaybar span{font-variant-numeric:tabular-nums;font-size:13px;color:var(--muted);min-width:64px;text-align:center}
+.banner{padding:8px 12px;border:1px solid var(--border);border-radius:10px;background:var(--panel2);font-size:13px}
+.tablewrap{max-height:320px;overflow:auto;border:1px solid var(--border);border-radius:10px;margin-top:10px}.tablewrap th{position:sticky;top:0;background:var(--panel);white-space:nowrap}
+tr.click{cursor:pointer}tr.click:hover td,tr.click:focus-visible td{background:var(--panel2)}.moves .clickable{cursor:pointer}.moves .clickable:hover{background:var(--panel2)}
 @media(max-width:860px){.wrap{padding:14px}.layout{grid-template-columns:1fr}.sides{grid-template-columns:1fr}body.setup .side-col{order:-1}}
 </style>
 <div class="wrap"><header><h1>LLM Chess Arena</h1><span class="tag" id="mode">LOCAL</span></header>
@@ -1345,11 +1352,14 @@ details.adv{margin-top:14px;border-top:1px solid var(--border);padding-top:12px}
 <form id="moveForm"><input id="typed" autocomplete="off" spellcheck="false" maxlength="16" placeholder="e4, Nf3, O-O or e7e8q" aria-label="Type your move"><button class="primary" type="submit">Play</button></form>
 <label class="check" id="offerRow"><input type="checkbox" id="offerDraw"> Offer a draw with my move</label></div>
 <div class="controls" id="controls" hidden><button type="button" id="takeback">Take back</button><button type="button" class="danger" id="resign">Resign</button></div>
+<div class="replaybar" id="replayBar" hidden><button type="button" id="rpFirst" aria-label="First position">⏮</button><button type="button" id="rpPrev" aria-label="Previous move">◀</button><span id="rpPos">0 / 0</span><button type="button" id="rpNext" aria-label="Next move">▶</button><button type="button" id="rpLast" aria-label="Last position">⏭</button><button type="button" class="primary" id="rpResume" hidden>Resume game</button><button type="button" id="rpClose">Close replay</button></div>
+<div class="banner" id="liveBanner" hidden>A live game is still running. <button type="button" class="link" id="toLive">Back to live game</button></div>
 <div class="notice" id="playNotice" role="alert"></div>
 </section>
 <aside class="side-col">
+<nav class="tabs" role="tablist" aria-label="Panels"><button type="button" role="tab" data-view="game" id="tabGame">Game</button><button type="button" role="tab" data-view="setup" id="tabSetup">New game</button><button type="button" role="tab" data-view="library" id="tabLibrary">Library</button></nav>
 <section class="panel" id="setupPanel" hidden>
-<div class="row spread"><h2>New game</h2><button type="button" class="link" id="backToGame" hidden>Back to last game</button></div>
+<div class="row spread"><h2>New game</h2></div>
 <div class="row presets" role="group" aria-label="Quick setups"><button type="button" data-preset="white">Play White vs LLM</button><button type="button" data-preset="black">Play Black vs LLM</button><button type="button" data-preset="llm">LLM vs LLM</button><button type="button" data-preset="hot">Two players</button></div>
 <form id="keyForm" class="keybox" hidden><label>OpenRouter API key<input id="api_key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your OpenRouter key" maxlength="1024" required></label><div class="row" style="margin-top:8px"><button type="submit" id="connect">Use key</button><span class="hint">Needed for LLM players. Kept in this server's memory only, never written to game files. Requests use your OpenRouter credits.</span></div><div class="notice" id="keyNotice" role="alert"></div></form>
 <div class="hint" id="keyReady" hidden style="margin-bottom:12px">OpenRouter key loaded for this session. <button type="button" class="link" id="changeKey">Change</button></div>
@@ -1375,13 +1385,22 @@ details.adv{margin-top:14px;border-top:1px solid var(--border);padding-top:12px}
 <div class="notice" id="setupNotice" role="alert"></div></form>
 </section>
 <section class="panel" id="gamePanel" hidden>
-<div class="result" id="resultBox" hidden><b id="resultTitle"></b><p id="resultReason"></p><div class="row"><button class="primary" type="button" id="rematch">Rematch</button><button type="button" id="rematchSwap">Rematch, swap colours</button><button type="button" id="newSetup">New setup</button></div></div>
+<div class="result" id="resultBox" hidden><b id="resultTitle"></b><p id="resultReason"></p><div class="row"><button class="primary" type="button" id="rematch">Rematch</button><button type="button" id="rematchSwap">Rematch, swap colours</button><button type="button" id="newSetup">New setup</button><button type="button" id="resumeBtn" hidden>Resume game</button></div></div>
 <div class="row spread"><h2>Moves</h2><button type="button" id="stop" hidden>Stop game</button></div>
 <div class="moves" id="moves" aria-label="Move list"></div>
 <div class="totals" id="totals"></div>
 <div class="row" style="margin-top:12px"><button type="button" id="pgn">Download PGN</button><button type="button" id="json">Download JSON</button></div>
 <details class="adv"><summary>LLM requests (<span id="reqCount">0</span>)</summary><div class="reqwrap"><table><thead><tr><th>Ply</th><th>Side</th><th>Try</th><th>Time</th><th>Tokens</th><th>Credits</th><th>Result</th></tr></thead><tbody id="reqRows"></tbody></table></div></details>
 <div class="notice" id="gameNotice" role="alert"></div>
+</section>
+<section class="panel" id="libraryPanel" hidden>
+<div id="replayBox" hidden style="margin-bottom:18px"><div class="row spread"><h2 id="replayTitle">Replay</h2><button type="button" class="link" id="rpClose2">Close replay</button></div><p class="hint" id="replayMeta"></p><div class="moves" id="replayMoves" aria-label="Replay moves"></div></div>
+<div class="row spread"><h2>Leaderboard</h2><button type="button" id="libRefresh">Refresh</button></div>
+<p class="hint">From the saved games in this app's data folder; demo games are excluded. Elo starts at 1500 (K = 32), so a few games say little. Invalid = share of a model's answers that were not a legal move.</p>
+<div class="tablewrap"><table><thead><tr><th>Player</th><th>Elo</th><th>Rated</th><th>W-D-L</th><th>Score</th><th>Invalid</th><th>Credits/game</th><th>s/move</th></tr></thead><tbody id="lbRows"></tbody></table></div>
+<h2 style="margin-top:18px">Saved games</h2>
+<div class="tablewrap"><table><thead><tr><th>Date</th><th>White</th><th>Black</th><th>Result</th><th>Moves</th></tr></thead><tbody id="gameRows"></tbody></table></div>
+<div class="notice" id="libNotice" role="alert"></div>
 </section>
 </aside></main></div>
 <script>
@@ -1410,11 +1429,11 @@ for(const k of NUMS)if(c[k]!==undefined)$(k).value=c[k];if(c.takebacks!==undefin
 function setupBody(){const b={takebacks:$('takebacks').checked,prompt_style:$('prompt_style').value,start_fen:$('start_fen').value.trim()};for(const side of SIDES){b[side+'_player']=player(side);b[side]=$(side).value.trim();b[side+'_reasoning']=$(side+'_reasoning').value;}for(const k of NUMS)b[k]=$(k).value;return b;}
 function rematchBody(swap){const c=current.config,b={takebacks:c.takebacks!==false,prompt_style:c.prompt_style||'classic',start_fen:c.start_fen||'',skip_model_check:true};for(const k of NUMS)b[k]=c[k];
 for(const side of SIDES){const from=swap?(side==='white'?'black':'white'):side;b[side+'_player']=c[from+'_player']||'llm';if(b[side+'_player']==='llm'){b[side]=c[from];b[side+'_reasoning']=c[from+'_reasoning']||'default';}}return b;}
-async function startGame(body,noticeId){say(noticeId,'');$('anywayBtn').hidden=true;try{await api('/api/start',body);view='game';say('playNotice','');await refresh();}catch(e){say(noticeId,e.message);if(e.code==='unknown_model'){pendingBody=Object.assign({},body,{skip_model_check:true});$('anywayBtn').hidden=noticeId!=='setupNotice';}}}
+async function startGame(body,noticeId){say(noticeId,'');$('anywayBtn').hidden=true;try{await api('/api/start',body);if(replay)closeReplay();view='game';say('playNotice','');await refresh();}catch(e){say(noticeId,e.message);if(e.code==='unknown_model'){pendingBody=Object.assign({},body,{skip_model_check:true});$('anywayBtn').hidden=noticeId!=='setupNotice';}}}
 function squareOf(el){const rect=el&&el.closest?el.closest('rect.square'):null;return rect?[...rect.classList].find(c=>/^[a-h][1-8]$/.test(c))||null:null;}
 function rectFor(sq){return $('board').querySelector('rect.square.'+sq);}
 function decorate(){const svg=$('board').querySelector('svg');if(!svg)return;svg.querySelectorAll('[data-deco]').forEach(e=>e.remove());svg.querySelectorAll('rect.square').forEach(r=>r.style.fill='');
-const live=!!(current&&current.human_to_move);$('board').classList.toggle('interactive',live);if(!live||!selected)return;const from=rectFor(selected);if(from)from.style.fill='#9fc27a';const done=new Set();
+const live=!replay&&!!(current&&current.human_to_move);$('board').classList.toggle('interactive',live);if(!live||!selected)return;const from=rectFor(selected);if(from)from.style.fill='#9fc27a';const done=new Set();
 for(const uci of current.legal_moves){const to=uci.slice(2,4);if(!uci.startsWith(selected)||done.has(to))continue;done.add(to);const r=rectFor(to);if(!r)continue;const size=parseFloat(r.getAttribute('width'));const c=document.createElementNS('http://www.w3.org/2000/svg','circle');c.setAttribute('cx',parseFloat(r.getAttribute('x'))+size/2);c.setAttribute('cy',parseFloat(r.getAttribute('y'))+size/2);c.setAttribute('r',size*.17);c.setAttribute('fill','rgba(16,37,25,.5)');c.setAttribute('data-deco',to);svg.append(c);}}
 function clearSelection(){selected=null;promo=null;$('promotion').hidden=true;decorate();}
 async function act(path,body){say('playNotice','');try{await api(path,body);clearSelection();await refresh();return true;}catch(e){say('playNotice',e.message);return false;}}
@@ -1424,30 +1443,61 @@ function tokensOf(a){const u=(a.response||{}).usage||{};return (u.prompt_tokens|
 function card(pos,side,s){const el=$(pos+'Card'),Side=cap(side),type=s.player_types[side],t=(s.usage_totals||{})[Side];const active=s.status==='running'&&s.active===Side;
 el.classList.toggle('active',active);el.classList.toggle('thinking',active&&type==='llm');if(!active){const c=el.querySelector('.pc-clock');c.textContent='';c.className='pc-clock';}el.querySelector('.pc-name').textContent=s.config[side]||(type==='human'?'Human':Side);
 let sub=Side+' · '+(type==='human'?'Human':'LLM');if(type==='llm'&&t&&t.requests)sub+=' · '+(t.prompt_tokens+t.completion_tokens).toLocaleString()+' tokens · '+t.cost.toFixed(4)+' credits';el.querySelector('.pc-sub').textContent=sub;}
-function renderMoves(s){const signature=JSON.stringify(s.moves);if(signature===lastMoves)return;lastMoves=signature;const box=$('moves');box.replaceChildren();
-if(!s.moves.length){const e=document.createElement('div');e.className='empty';e.textContent=s.id?'No moves yet.':'Moves will appear here.';box.append(e);return;}
-const first=s.moves[0].side==='Black';const cells=first?[null,...s.moves]:s.moves.slice();const startNo=s.config.start_fen?parseInt(s.config.start_fen.split(' ')[5],10)||1:1;
-for(let i=0;i<cells.length;i+=2){const n=document.createElement('div');n.className='n';n.textContent=(startNo+i/2)+'.';box.append(n);for(const move of [cells[i],cells[i+1]]){const d=document.createElement('div');if(move){d.textContent=move.san+(move.offer_draw?' (=)':'');d.title=move.model+' · '+move.uci+(move.offer_draw?' · draw offered':'');const t=document.createElement('small');t.textContent=move.seconds.toFixed(1)+'s';d.append(t);if(move===s.moves[s.moves.length-1])d.className='last';}else d.textContent=i===0&&first?'…':'';box.append(d);}}
-box.scrollTop=box.scrollHeight;}
+function fillMoves(box,moves,startFen,emptyText,highlight,onPick){box.replaceChildren();
+if(!moves.length){const e=document.createElement('div');e.className='empty';e.textContent=emptyText;box.append(e);return;}
+const first=moves[0].side==='Black';const cells=first?[null,...moves]:moves.slice();const startNo=startFen?parseInt(startFen.split(' ')[5],10)||1:1;
+for(let i=0;i<cells.length;i+=2){const n=document.createElement('div');n.className='n';n.textContent=(startNo+i/2)+'.';box.append(n);
+for(const move of [cells[i],cells[i+1]]){const d=document.createElement('div');if(move){const index=moves.indexOf(move);d.textContent=move.san+(move.offer_draw?' (=)':'');d.title=(move.model||'')+' · '+move.uci+(move.offer_draw?' · draw offered':'');const t=document.createElement('small');t.textContent=(typeof move.seconds==='number'?move.seconds.toFixed(1):'?')+'s';d.append(t);if(index===highlight)d.classList.add('last');
+if(onPick){d.classList.add('clickable');d.tabIndex=0;d.onclick=()=>onPick(index+1);d.onkeydown=e=>{if(e.key==='Enter')onPick(index+1);};}}else d.textContent=i===0&&first?'…':'';box.append(d);}}
+const mark=box.querySelector('.last');if(onPick&&mark)mark.scrollIntoView({block:'nearest'});else if(!onPick)box.scrollTop=box.scrollHeight;}
+function renderMoves(s){const signature=JSON.stringify(s.moves);if(signature===lastMoves)return;lastMoves=signature;fillMoves($('moves'),s.moves,s.config.start_fen,s.id?'No moves yet.':'Moves will appear here.',s.moves.length-1,null);}
+const START_FEN='rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';let replay=null;
+const outcome=g=>g.result==='*'?cap(g.status):g.result;const sideName=(rec,side)=>rec.config[side]||cap(side);
+function cell(tr,text){const td=document.createElement('td');td.textContent=text;tr.append(td);return td;}
+function emptyRow(body,text,span){const tr=document.createElement('tr');cell(tr,text).colSpan=span;body.append(tr);}
+async function loadLibrary(){say('libNotice','');try{const [g,l]=await Promise.all([api('/api/games').then(r=>r.json()),api('/api/leaderboard').then(r=>r.json())]);renderLibrary(g.games,l.players);}catch(e){say('libNotice',e.message);}}
+function renderLibrary(games,players){const lb=$('lbRows');lb.replaceChildren();if(!players.length)emptyRow(lb,'No saved non-demo games yet.',8);
+for(const p of players){const tr=document.createElement('tr');for(const v of [p.key,p.elo??'—',p.rated,p.wins+'-'+p.draws+'-'+p.losses,p.score===null?'—':p.score+'%',p.invalid_rate===null?'—':p.invalid_rate+'%',p.avg_cost===null?'—':p.avg_cost.toFixed(4),p.avg_move_seconds??'—'])cell(tr,v);lb.append(tr);}
+const rows=$('gameRows');rows.replaceChildren();if(!games.length)emptyRow(rows,'No saved games yet.',5);
+for(const g of games){const tr=document.createElement('tr');tr.className='click';tr.tabIndex=0;tr.title='Open replay';for(const v of [g.date+(g.demo?' · demo':''),g.sides.White.name,g.sides.Black.name,outcome(g),g.moves])cell(tr,v);
+tr.onclick=()=>openReplay(g.id);tr.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();openReplay(g.id);}};rows.append(tr);}}
+async function openReplay(id){say('libNotice','');try{const rec=await(await api('/api/games/'+encodeURIComponent(id))).json();const positions=[{fen:rec.config.start_fen||START_FEN,last:''}].concat(rec.moves.map(m=>({fen:m.fen,last:m.uci})));
+replay={record:rec,ply:positions.length-1,positions,svgs:{},orientation:rec.config.white_player!=='human'&&rec.config.black_player==='human'?'black':'white'};clearSelection();showReplay();}catch(e){say('libNotice',e.message);}}
+async function showReplay(){const r=replay;if(!r)return;const rec=r.record,key=r.ply,pos=r.positions[key],last=r.positions.length-1;
+$('replayBox').hidden=$('replayBar').hidden=false;$('playBar').hidden=$('controls').hidden=true;$('liveBanner').hidden=!(current&&current.status==='running');
+say('replayTitle','Replay: '+sideName(rec,'white')+' vs '+sideName(rec,'black'));say('replayMeta',rec.id.slice(0,4)+'-'+rec.id.slice(4,6)+'-'+rec.id.slice(6,8)+' · '+outcome(rec)+' · '+rec.reason);
+say('status','Replay');say('reason',(key?'After '+rec.moves[key-1].san:'Start position')+' · '+outcome(rec));say('rpPos',key+' / '+last);
+$('rpFirst').disabled=$('rpPrev').disabled=key===0;$('rpNext').disabled=$('rpLast').disabled=key===last;$('rpResume').hidden=!(['interrupted','stopped'].includes(rec.status)&&current&&current.can_start);
+fillMoves($('replayMoves'),rec.moves,rec.config.start_fen,'No moves in this game.',key-1,step);
+for(const [pos2,side] of [['top',r.orientation==='black'?'white':'black'],['bottom',r.orientation]]){const el=$(pos2+'Card'),t=(rec.usage_totals||{})[cap(side)];el.classList.remove('active','thinking');el.querySelector('.pc-clock').textContent='';el.querySelector('.pc-name').textContent=sideName(rec,side);
+el.querySelector('.pc-sub').textContent=cap(side)+' · '+(rec.config[side+'_player']==='human'?'Human':'LLM')+(t&&t.requests?' · '+t.cost.toFixed(4)+' credits':'');}
+if(!r.svgs[key]){try{r.svgs[key]=(await(await api('/api/board?fen='+encodeURIComponent(pos.fen)+'&last='+encodeURIComponent(pos.last)+'&orientation='+r.orientation)).json()).svg;}catch(e){say('libNotice',e.message);return;}}
+if(replay===r&&r.ply===key){$('board').innerHTML=r.svgs[key];lastBoard='';}}
+function step(to){if(!replay)return;replay.ply=Math.max(0,Math.min(replay.positions.length-1,to));showReplay();}
+function closeReplay(){replay=null;lastBoard='';$('replayBox').hidden=$('replayBar').hidden=$('liveBanner').hidden=true;if(current)render(current);}
+async function resumeGame(id,noticeId){say(noticeId,'');try{await api('/api/resume',id?{id}:{});if(replay)closeReplay();view='game';await refresh();}catch(e){say(noticeId,e.message);}}
+function setView(v){view=v;if(v==='library')loadLibrary();if(current)render(current);}
 function renderRequests(s){const signature=JSON.stringify(s.attempts);if(signature===lastAttempts)return;lastAttempts=signature;say('reqCount',String(s.attempts.length));const rows=$('reqRows');rows.replaceChildren();
 for(const a of s.attempts.slice().reverse()){const tr=document.createElement('tr');const cost=((a.response||{}).usage||{}).cost;for(const [text,cls] of [[a.ply],[a.side],[a.attempt],[a.seconds.toFixed(1)+'s'],[tokensOf(a)||'—'],[typeof cost==='number'?cost.toFixed(4):'—'],[a.error||'OK',a.error?'err':'']]){const td=document.createElement('td');td.textContent=text;if(cls)td.className=cls;tr.append(td);}rows.append(tr);}
 const t=s.usage_totals||{},spent=['White','Black'].filter(k=>t[k]&&t[k].requests);say('totals',spent.length?'Spent: '+spent.map(k=>k+' '+t[k].cost.toFixed(4)+' credits ('+t[k].requests+' requests)').join(' · '):'');}
 function render(s){current=s;receivedAt=performance.now();$('mode').textContent=(s.demo?'DEMO · random mover':'OpenRouter')+' · v'+s.app_version;if(!initialized){initForm(s);initialized=true;}
-const running=s.status==='running',humans=Object.values(s.player_types).filter(p=>p==='human').length;if(running)view='game';else if(view===null)view=s.id?'game':'setup';
-$('setupPanel').hidden=view!=='setup';$('gamePanel').hidden=view!=='game';$('backToGame').hidden=!s.id;document.body.classList.toggle('setup',view==='setup');keyUI();
+const running=s.status==='running',humans=Object.values(s.player_types).filter(p=>p==='human').length;if(view===null)view=s.id?'game':'setup';if(running&&view==='setup')view='game';
+$('setupPanel').hidden=view!=='setup';$('gamePanel').hidden=view!=='game';$('libraryPanel').hidden=view!=='library';document.body.classList.toggle('setup',view==='setup');keyUI();
+for(const b of document.querySelectorAll('.tabs [data-view]'))b.setAttribute('aria-selected',String(b.dataset.view===view));$('tabGame').disabled=!s.id;$('tabSetup').disabled=running;
+if(replay){$('liveBanner').hidden=!running;$('rpResume').hidden=!(['interrupted','stopped'].includes(replay.record.status)&&s.can_start);}else{
 say('status',running?(s.human_to_move&&humans===1?'Your move':s.active+' to move'):(s.result!=='*'?'Game over · '+s.result:(s.id?cap(s.status):'Ready')));say('reason',s.id?s.reason:'Choose players, then start a game.');
 const key=s.id+':'+s.moves.length+':'+s.status+':'+s.human_to_move;if(key!==turnKey){turnKey=key;selected=null;promo=null;$('promotion').hidden=true;$('offerDraw').checked=false;}
 if(s.svg!==lastBoard){$('board').innerHTML=s.svg;lastBoard=s.svg;}decorate();
 const top=s.orientation==='black'?'white':'black';card('top',top,s);card('bottom',top==='white'?'black':'white',s);
 $('playBar').hidden=!s.human_to_move;$('playHint').textContent=(humans===2?s.active+' to move. ':'')+'Click a piece, then a highlighted square. Or type a move.';
 $('offerBanner').hidden=!s.can_answer_draw;if(s.can_answer_draw){const who=s.draw_offer.toLowerCase();$('offerText').textContent=s.draw_offer+(s.player_types[who]==='llm'?' ('+s.config[who]+')':'')+' offers a draw. Making a move declines it.';}
-$('offerRow').hidden=!s.can_offer_draw||s.can_answer_draw;$('controls').hidden=!(running&&humans>0);$('takeback').hidden=!s.takebacks_allowed;$('takeback').disabled=!s.can_takeback;$('resign').hidden=!s.resign_side;if(s.resign_side)$('resign').textContent='Resign as '+s.resign_side;
-$('stop').hidden=!running;$('resultBox').hidden=running||!s.id;if(!running&&s.id){say('resultTitle',s.result==='*'?cap(s.status):(s.result==='1/2-1/2'?'Draw':(s.result==='1-0'?'White wins':'Black wins'))+' · '+s.result);say('resultReason',s.reason);$('rematch').disabled=$('rematchSwap').disabled=!s.can_start;}
+$('offerRow').hidden=!s.can_offer_draw||s.can_answer_draw;$('controls').hidden=!((running||s.can_takeback)&&humans>0);}$('takeback').hidden=!s.takebacks_allowed;$('takeback').disabled=!s.can_takeback;$('resign').hidden=!s.resign_side;if(s.resign_side)$('resign').textContent='Resign as '+s.resign_side;
+$('stop').hidden=!running;$('resultBox').hidden=running||!s.id;if(!running&&s.id){say('resultTitle',s.result==='*'?cap(s.status):(s.result==='1/2-1/2'?'Draw':(s.result==='1-0'?'White wins':'Black wins'))+' · '+s.result);say('resultReason',s.reason);$('rematch').disabled=$('rematchSwap').disabled=!s.can_start;}$('resumeBtn').hidden=!s.can_resume;$('resumeBtn').disabled=!s.can_start;
 renderMoves(s);renderRequests(s);$('pgn').disabled=$('json').disabled=!s.id;if(s.storage_error)say('gameNotice',s.storage_error);}
 async function poll(){try{render(await(await api('/api/state')).json());}catch(e){say('status','Connection lost');say('reason',e.message+'. Is the server still running?');current=null;}setTimeout(poll,350);}
 setInterval(()=>{if(!current)return;const dt=(performance.now()-receivedAt)/1000;for(const pos of ['top','bottom']){const el=$(pos+'Card'),clock=el.querySelector('.pc-clock');if(!el.classList.contains('active')){clock.textContent='';clock.className='pc-clock';continue;}
 if(current.remaining!==null){const left=Math.max(0,current.remaining-dt);clock.textContent=fmt(left);clock.className='pc-clock'+(left<10?' low':'');}else{clock.textContent=fmt((current.turn_elapsed||0)+dt);clock.className='pc-clock up';}}},100);
-$('board').addEventListener('click',e=>{if(!current||!current.human_to_move||promo)return;const sq=squareOf(e.target);if(!sq)return;
+$('board').addEventListener('click',e=>{if(replay||!current||!current.human_to_move||promo)return;const sq=squareOf(e.target);if(!sq)return;
 if(selected){const matches=current.legal_moves.filter(u=>u.slice(0,4)===selected+sq);if(matches.length===1){play(matches[0]);return;}if(matches.length>1){promo=selected+sq;$('promotion').hidden=false;$('promotion').querySelector('button').focus();return;}}
 selected=sq!==selected&&current.legal_moves.some(u=>u.startsWith(sq))?sq:null;decorate();});
 document.querySelectorAll('#promotion [data-piece]').forEach(b=>b.onclick=()=>{if(promo)play(promo+b.dataset.piece);});
@@ -1460,7 +1510,12 @@ document.querySelectorAll('[data-preset]').forEach(b=>b.onclick=()=>{const p=PRE
 $('swapBtn').onclick=()=>{const w=[player('white'),$('white').value,$('white_reasoning').value];setPlayer('white',player('black'));$('white').value=$('black').value;$('white_reasoning').value=$('black_reasoning').value;setPlayer('black',w[0]);$('black').value=w[1];$('black_reasoning').value=w[2];syncSetup();};
 $('setup').onsubmit=e=>{e.preventDefault();startGame(setupBody(),'setupNotice');};$('anywayBtn').onclick=()=>{if(pendingBody)startGame(pendingBody,'setupNotice');};
 $('rematch').onclick=()=>startGame(rematchBody(false),'gameNotice');$('rematchSwap').onclick=()=>startGame(rematchBody(true),'gameNotice');
-$('newSetup').onclick=()=>{view='setup';if(current){initForm(current);render(current);}};$('backToGame').onclick=()=>{view='game';if(current)render(current);};
+$('newSetup').onclick=()=>{if(current)initForm(current);setView('setup');};
+document.querySelectorAll('.tabs [data-view]').forEach(b=>b.onclick=()=>setView(b.dataset.view));$('libRefresh').onclick=loadLibrary;
+$('rpFirst').onclick=()=>step(0);$('rpPrev').onclick=()=>step(replay.ply-1);$('rpNext').onclick=()=>step(replay.ply+1);$('rpLast').onclick=()=>step(replay.positions.length-1);
+$('rpClose').onclick=$('rpClose2').onclick=closeReplay;$('toLive').onclick=()=>{closeReplay();setView('game');};
+$('rpResume').onclick=()=>resumeGame(replay.record.id,'libNotice');$('resumeBtn').onclick=()=>resumeGame(null,'gameNotice');
+document.addEventListener('keydown',e=>{if(!replay||e.target.closest('input,select,textarea'))return;const moves={ArrowLeft:replay.ply-1,ArrowRight:replay.ply+1,Home:0,End:replay.positions.length-1};if(e.key in moves){e.preventDefault();step(moves[e.key]);}});
 $('changeKey').onclick=()=>{keyEditing=true;keyUI();$('api_key').focus();};
 $('keyForm').onsubmit=async e=>{e.preventDefault();say('keyNotice','');try{await api('/api/key',{key:$('api_key').value});$('api_key').value='';keyEditing=false;await refresh();}catch(err){say('keyNotice',err.message);}};
 for(const ext of ['pgn','json'])$(ext).onclick=async()=>{try{const r=await api('/api/export/'+ext);const url=URL.createObjectURL(await r.blob());const a=document.createElement('a');a.href=url;a.download=(current.id||'chess')+'.'+ext;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){say('gameNotice',e.message);}};

@@ -32,6 +32,21 @@ No key or credits? Run `python llm_chess.py --demo` and play against a random le
 - **In the move list**, offers are marked `(=)`.
 - **LLM-vs-LLM games** never include draw offers.
 
+## Library, leaderboard and resuming
+
+- **Library** (tab next to **Game** and **New game**) lists saved games, newest first. Click one to replay it on the board:
+  - **⏮ ◀ ▶ ⏭**, the ← → Home End keys, or a click on any move.
+  - A live game keeps running while you replay; **Back to live game** returns to it.
+- **Leaderboard** ranks every player in your saved non-demo games:
+  - **Elo** starts at 1500 with K = 32, so treat a handful of games as a hint, not a verdict.
+  - Wins, draws and losses.
+  - **Invalid**: the share of a model's answers that were not a legal move.
+  - Average credits per game and seconds per move.
+  - The same model at a different reasoning effort is listed separately, e.g. `model (high)`.
+  - All humans count as one player, `Human`. Hot-seat games are not rated.
+- **Resume game** continues a stopped or interrupted game, for example after topping up credits (402) or fixing a key (401). It is offered on the result banner and in replay. The saved moves are replayed and checked before play continues in the same files.
+- **Take back after checkmate or stalemate**: in a game with a human, **Take back** stays available when the board ends the game and reopens it. A resignation or an agreed draw is final.
+
 ## Models and costs
 
 - **Model IDs autocomplete** from OpenRouter's public model list. The line under each field shows price per million tokens, context size, and whether the model supports reasoning. The reasoning-effort menu offers only the levels that model supports.
@@ -58,7 +73,7 @@ Under **Advanced settings**:
 ## Files and options
 
 - **Logs**: PGN and JSON files are saved to `chess_games/` after every move.
-  - In the JSON: human moves are marked `"player": "human"` and draw offers `"offer_draw": true`. Taken-back moves are kept under `takebacks`. The request log has each attempt's usage.
+  - In the JSON: human moves are marked `"player": "human"` and draw offers `"offer_draw": true`. Taken-back moves are kept under `takebacks`. The request log has each attempt's usage and `kind` (ok, invalid, api, timeout, discarded). `end_kind` records how the game ended.
   - In the PGN: `WhitePlayer`/`BlackPlayer` tags and a `Takebacks` count.
 - **Theme**: the app follows your system's light or dark setting.
 - **Command-line options**:
