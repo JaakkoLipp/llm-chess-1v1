@@ -633,7 +633,7 @@ class CliRouter:
     def __init__(self, paths, local_url=None, local_key=None):
         self.paths = dict(paths)
         self.local_url, self.local_key = local_url, local_key
-        self.local_cache = (0.0, [])
+        self.local_cache = None  # (monotonic stamp, models); None until the first fetch
 
     def available(self, kind):
         return bool(self.paths.get(kind))
@@ -642,9 +642,8 @@ class CliRouter:
         """local/<id> entries from the local server's /models (cached 60 s; empty when unreachable)."""
         if not self.local_url:
             return []
-        stamp, cached = self.local_cache
-        if time.monotonic() - stamp < 60:
-            return cached
+        if self.local_cache and time.monotonic() - self.local_cache[0] < 60:
+            return self.local_cache[1]
         listed = []
         try:
             connect, _, models_path = local_endpoint(self.local_url)

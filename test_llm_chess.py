@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 import chess
 import chess.engine
@@ -1827,6 +1828,13 @@ class StructuredAndLocalTests(ArenaTestCase):
                         chess.Board(), [], '', 5, control, {})
         self.assertEqual((result['content'], result['reasoning']), ('{"move":"e2e4"}', 'Weighing e4.'))
         self.assertIn('Weighing', seen)
+
+    def test_local_models_listed_right_after_boot(self):
+        # Regression: a 0.0 'never fetched' stamp looked fresh while time.monotonic() < 60 (fresh CI runners).
+        local = FakeChatServer(self, reply='{"move":"e2e4"}')
+        router = llm_chess.CliRouter({}, local_url=local.url)
+        with unittest.mock.patch.object(llm_chess.time, 'monotonic', return_value=5.0):
+            self.assertEqual([m['id'] for m in router.models()], ['local/llama3.2'])
 
     def test_local_server_down(self):
         router = llm_chess.CliRouter({}, local_url='http://127.0.0.1:9/v1')
