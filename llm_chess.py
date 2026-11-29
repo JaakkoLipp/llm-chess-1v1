@@ -17,6 +17,11 @@ board diagram and numbered PGN ("classic" keeps the v1.0-v1.3 prompt). Games can
 start from any legal FEN position. The Library tab replays saved games and ranks
 players (Elo, invalid-reply rate, cost); stopped or interrupted games can be
 resumed, and a takeback can undo a checkmate or stalemate in games with a human.
+v1.6: each LLM's reasoning is shown (live with streaming) and saved per move; a
+Stockfish evaluation bar appears when Stockfish is installed (--stockfish PATH);
+knockout tournaments crown a champion; model IDs claude-cli/<model> and
+codex-cli/<model> run through your logged-in `claude -p` / `codex exec`
+subscriptions instead of OpenRouter.
 PGN and JSON records are saved after every move in ./chess_games (configurable).
 Keys entered in the UI are kept in server memory only, never in game files.
 The app binds only to the local machine.
@@ -32,6 +37,7 @@ the remote provider may still finish/bill an already submitted request.
 """
 
 import argparse
+from collections import OrderedDict
 import copy
 from datetime import datetime, timezone
 import difflib
@@ -45,6 +51,9 @@ import queue
 import random
 import re
 import secrets
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from urllib.parse import parse_qs, urlparse
@@ -52,6 +61,7 @@ import webbrowser
 
 try:
     import chess
+    import chess.engine
     import chess.pgn
     import chess.svg
 except ImportError:
@@ -81,9 +91,18 @@ class TurnAbandoned(Exception):
     """The position changed (takeback) while an LLM request was in flight."""
 
 
-APP_VERSION = '1.5.0'
+APP_VERSION = '1.6.0'
 REASONING_EFFORTS = ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 PROMPT_STYLES = ('classic', 'rich')
+REASONING_LIMIT = 20_000  # characters of reasoning kept per reply
+THINKING_TAIL = 12_000    # characters of live reasoning sent with each poll
+ENGINE_CANDIDATES = ('/usr/games/stockfish', '/opt/homebrew/bin/stockfish', '/usr/local/bin/stockfish')
+# Model IDs with these prefixes run through the user's logged-in CLI (their subscription), not OpenRouter.
+CLI_PREFIXES = {'claude-cli/': 'claude', 'codex-cli/': 'codex'}
+CLI_NAMES = {'claude': 'Claude Code CLI (claude -p)', 'codex': 'Codex CLI (codex exec)'}
+CLI_MODELS = {'claude': ('default', 'sonnet', 'opus', 'haiku'), 'codex': ('default', 'gpt-5-codex', 'gpt-5')}
+CLI_SYSTEM_PROMPT = ('You are playing a game of chess through a program. Answer exactly as the user message asks: '
+                     'a single JSON object, with no tools and no other text.')
 GAME_ID_RE = re.compile(r'\d{8}T\d{6}Z-[0-9a-f]{6}')
 ATTEMPT_KINDS = ('ok', 'invalid', 'api', 'timeout', 'discarded')
 WHITE_SCORE = {'1-0': 1.0, '0-1': 0.0, '1/2-1/2': 0.5}
@@ -127,6 +146,11 @@ class RequestControl:
         self.event = threading.Event()
         self.connection = None
         self.lock = threading.Lock()
+        self.on_progress = None  # callable(reasoning_so_far, content_so_far) for live display
+
+    def progress(self, reasoning, content):
+        if self.on_progress is not None and not self.event.is_set():
+            self.on_progress(reasoning, content)
 
     def attach(self, connection):
         with self.lock:
@@ -221,6 +245,28 @@ def parse_retry_after(value):
     return min(60.0, seconds) if math.isfinite(seconds) and seconds >= 0 else None
 
 
+def reasoning_text(holder, joiner):
+    """Readable reasoning from a message or delta: the `reasoning` string, else readable
+    `reasoning_details` items (text/summary; encrypted items are skipped)."""
+    if not isinstance(holder, dict):
+        return ''
+    if isinstance(holder.get('reasoning'), str) and holder['reasoning']:
+        return holder['reasoning']
+    parts = []
+    for item in holder.get('reasoning_details') or []:
+        if isinstance(item, dict):
+            text = item.get('text') if item.get('type') == 'reasoning.text' else (
+                item.get('summary') if item.get('type') == 'reasoning.summary' else None)
+            if isinstance(text, str) and text:
+                parts.append(text)
+    return joiner.join(parts)
+
+
+def clip_reasoning(text):
+    """Keep the end of very long reasoning: that is where the model decides."""
+    return text if len(text) <= REASONING_LIMIT else '… ' + text[-REASONING_LIMIT:]
+
+
 def openrouter_result(status, raw, retry_after, model):
     """Map an OpenRouter HTTP response to a provider result, or raise ApiError."""
     if status != 200:
@@ -241,11 +287,66 @@ def openrouter_result(status, raw, retry_after, model):
             detail = redact_detail(choice['error'])
             raise ApiError('The model failed mid-generation' + (': ' + detail if detail else '.'), True)
         content = choice['message']['content']
+        reasoning = reasoning_text(choice['message'], '\n\n')
     except (KeyError, IndexError, TypeError, AttributeError):
         raise ApiError('OpenRouter returned no completion.', True)
-    return {'content': content or '', 'usage': data.get('usage') or {},
+    return {'content': content or '', 'reasoning': clip_reasoning(reasoning), 'usage': data.get('usage') or {},
             'finish_reason': choice.get('finish_reason'),
             'model': data.get('model', model), 'id': data.get('id')}
+
+
+def openrouter_connection(timeout):
+    return http.client.HTTPSConnection('openrouter.ai', timeout=timeout)
+
+
+def read_stream(response, control, model):
+    """Collect an OpenRouter SSE stream (stream: true) into a provider result.
+
+    Ignores `:` keep-alive comments, stops at `data: [DONE]`, raises a retryable ApiError
+    for a mid-stream error, and reports live reasoning through control.progress().
+    """
+    content, reasoning = [], []
+    usage, finish, gen_id, served = {}, None, None, model
+    received, last_report = 0, 0.0
+    while True:
+        line = response.readline(1_000_001)
+        if not line:
+            break
+        received += len(line)
+        if received > 4_000_000:
+            raise ApiError('Provider stream exceeded 4 MB.')
+        line = line.strip()
+        if not line.startswith(b'data:'):
+            continue  # blank separators and ": OPENROUTER PROCESSING" comments
+        data = line[5:].strip()
+        if data == b'[DONE]':
+            break
+        chunk = json.loads(data)
+        if chunk.get('error'):
+            detail = redact_detail(chunk['error'])
+            raise ApiError('The model failed mid-generation' + (': ' + detail if detail else '.'), True)
+        usage = chunk.get('usage') or usage
+        gen_id, served = chunk.get('id') or gen_id, chunk.get('model') or served
+        for choice in chunk.get('choices') or []:
+            if not isinstance(choice, dict):
+                continue
+            if choice.get('error'):
+                detail = redact_detail(choice['error'])
+                raise ApiError('The model failed mid-generation' + (': ' + detail if detail else '.'), True)
+            delta = choice.get('delta') or {}
+            if isinstance(delta.get('content'), str):
+                content.append(delta['content'])
+            piece = reasoning_text(delta, '')
+            if piece:
+                reasoning.append(piece)
+            finish = choice.get('finish_reason') or finish
+        if reasoning and time.monotonic() - last_report >= .2:
+            last_report = time.monotonic()
+            control.progress(''.join(reasoning), ''.join(content))
+    if reasoning:
+        control.progress(''.join(reasoning), ''.join(content))
+    return {'content': ''.join(content), 'reasoning': clip_reasoning(''.join(reasoning)), 'usage': usage,
+            'finish_reason': finish, 'model': served, 'id': gen_id}
 
 
 def openrouter(config, board, history, feedback, remaining, control, situation):
@@ -254,12 +355,12 @@ def openrouter(config, board, history, feedback, remaining, control, situation):
         'model': config['white'] if board.turn else config['black'],
         'messages': [{'role': 'user', 'content': prompt}],
         'max_tokens': config['max_tokens'],
-        'stream': False,
+        'stream': bool(config.get('stream_reasoning')),
     }
     effort = config.get('white_reasoning' if board.turn else 'black_reasoning', 'default')
     if effort != 'default':
         payload['reasoning'] = {'effort': effort}
-    connection = http.client.HTTPSConnection('openrouter.ai', timeout=max(.05, remaining))
+    connection = openrouter_connection(max(.05, remaining))
     control.attach(connection)
     try:
         connection.request('POST', '/api/v1/chat/completions', json.dumps(payload), {
@@ -268,6 +369,8 @@ def openrouter(config, board, history, feedback, remaining, control, situation):
             'X-Title': 'Local LLM Chess',
         })
         response = connection.getresponse()
+        if payload['stream'] and response.status == 200:
+            return read_stream(response, control, payload['model'])
         raw = response.read(2_000_001)
         if len(raw) > 2_000_000:
             raise ApiError('Provider response exceeded 2 MB.')
@@ -279,14 +382,228 @@ def openrouter(config, board, history, feedback, remaining, control, situation):
         connection.close()
 
 
+def cli_kind(model):
+    """'claude' / 'codex' for CLI-routed model IDs, else None (OpenRouter)."""
+    for prefix, kind in CLI_PREFIXES.items():
+        if isinstance(model, str) and model.startswith(prefix):
+            return kind
+    return None
+
+
+def find_cli(name, explicit=None):
+    """A CLI on PATH (or an explicit path), also checking common user install folders."""
+    home = Path.home()
+    options = (explicit,) if explicit else (shutil.which(name), str(home / '.local' / 'bin' / name),
+                                            str(home / '.claude' / 'local' / name), f'/opt/homebrew/bin/{name}',
+                                            f'/usr/local/bin/{name}')
+    for path in options:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+class ProcessCloser:
+    """Lets RequestControl.cancel() kill a CLI subprocess like it closes an HTTP connection."""
+    def __init__(self, process):
+        self.process = process
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+
+
+def run_cli(args, prompt, control, on_event):
+    """Run a CLI with the prompt on stdin in an empty temp folder; feed each JSON stdout line to on_event.
+
+    Returns (exit code, stderr tail). Cancellation (deadline, stop, takeback) kills the process.
+    """
+    env = {key: value for key, value in os.environ.items() if key != 'OPENROUTER_API_KEY'}
+    workdir = tempfile.mkdtemp(prefix='llm-chess-')
+    if os.name == 'nt' and args[0].lower().endswith(('.cmd', '.bat')):
+        args = ['cmd', '/c'] + args
+    try:
+        process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   cwd=workdir, env=env)
+    except OSError as exc:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise ApiError(f'Could not start {Path(args[0]).name}: {type(exc).__name__}.') from exc
+    stderr = []
+    reader = threading.Thread(target=lambda: stderr.append(process.stderr.read(200_000)), daemon=True)
+    reader.start()
+    try:
+        control.attach(ProcessCloser(process))
+        try:
+            process.stdin.write(prompt.encode('utf-8'))
+            process.stdin.close()
+        except OSError:
+            pass
+        received = 0
+        for raw in process.stdout:
+            received += len(raw)
+            if received > 8_000_000:
+                raise ApiError('CLI output exceeded 8 MB.')
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue  # banners or log lines
+            if isinstance(event, dict):
+                on_event(event)
+        code = process.wait(timeout=10)
+        reader.join(2)
+        if control.event.is_set():
+            raise Cancelled()
+        tail = (stderr[0] if stderr else b'').decode('utf-8', 'replace').strip()[-400:]
+        return code, redact_detail({'message': tail})
+    finally:
+        if process.poll() is None:
+            process.kill()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def cli_failure(name, code, stderr, detail=''):
+    text = detail or stderr or 'no error text'
+    return ApiError(f'{CLI_NAMES[name]} failed (exit code {code}): {text}', False)
+
+
+def claude_cli(path, config, board, history, feedback, remaining, control, situation):
+    """One move through `claude -p` (Claude subscription login), streaming its thinking live."""
+    side = 'white' if board.turn else 'black'
+    model = config[side][len('claude-cli/'):]
+    effort = config.get(side + '_reasoning', 'default')
+    args = [path, '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+            '--tools', '', '--strict-mcp-config', '--no-session-persistence', '--system-prompt', CLI_SYSTEM_PROMPT]
+    if model and model != 'default':
+        args += ['--model', model]
+    if effort != 'default':
+        args += ['--effort', {'none': 'low', 'minimal': 'low'}.get(effort, effort)]
+    live, thinking, texts, result = [], [], [], {}
+
+    def on_event(event):
+        kind = event.get('type')
+        if kind == 'stream_event':
+            delta = (event.get('event') or {}).get('delta') or {}
+            if delta.get('type') == 'thinking_delta' and isinstance(delta.get('thinking'), str):
+                live.append(delta['thinking'])
+                control.progress(''.join(live), '')
+        elif kind == 'assistant':
+            for block in (event.get('message') or {}).get('content') or []:
+                if isinstance(block, dict) and block.get('type') == 'thinking' and isinstance(block.get('thinking'), str):
+                    thinking.append(block['thinking'])
+                elif isinstance(block, dict) and block.get('type') == 'text' and isinstance(block.get('text'), str):
+                    texts.append(block['text'])
+        elif kind == 'result':
+            result.update(event)
+
+    prompt = build_prompt(board, history, feedback, situation, config.get('prompt_style', 'classic'))
+    code, stderr = run_cli(args, prompt, control, on_event)
+    if result.get('is_error') or (code and not result):
+        detail = str(result.get('result') or '')[:400]
+        if any(word in detail.lower() for word in ('overloaded', 'timeout', '529', '500')):
+            raise ApiError(f'{CLI_NAMES["claude"]}: {detail}', True)
+        raise cli_failure('claude', code, stderr, detail)
+    usage = result.get('usage') or {}
+    tokens_in = sum(number(usage.get(k)) for k in ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'))
+    content = result.get('result') if isinstance(result.get('result'), str) else ''.join(texts)
+    return {'content': content or '', 'reasoning': clip_reasoning('\n\n'.join(thinking) or ''.join(live)),
+            'usage': {'prompt_tokens': int(tokens_in), 'completion_tokens': int(number(usage.get('output_tokens')))},
+            'finish_reason': 'stop', 'model': config[side], 'id': result.get('session_id')}
+
+
+def codex_cli(path, config, board, history, feedback, remaining, control, situation):
+    """One move through `codex exec` (ChatGPT subscription login), streaming reasoning items live."""
+    side = 'white' if board.turn else 'black'
+    model = config[side][len('codex-cli/'):]
+    effort = config.get(side + '_reasoning', 'default')
+    args = [path, 'exec', '--json', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only',
+            '-c', 'approval_policy="never"', '--color', 'never']
+    if model and model != 'default':
+        args += ['-m', model]
+    if effort != 'default':
+        args += ['-c', f'model_reasoning_effort="{"minimal" if effort == "none" else effort}"']
+    args.append('-')
+    reasoning, messages, usage, failure = {}, [], {}, []
+
+    def on_event(event):
+        kind = event.get('type', '')
+        item = event.get('item') if isinstance(event.get('item'), dict) else {}
+        if kind.startswith('item.') and item.get('type') == 'reasoning':
+            text = item.get('text') or item.get('summary')
+            if isinstance(text, str):
+                reasoning[item.get('id') or len(reasoning)] = text
+                control.progress('\n\n'.join(reasoning.values()), '')
+        elif kind == 'item.completed' and item.get('type') == 'agent_message' and isinstance(item.get('text'), str):
+            messages.append(item['text'])
+        elif kind == 'turn.completed' and isinstance(event.get('usage'), dict):
+            usage.update(event['usage'])
+        elif kind in ('turn.failed', 'error'):
+            error = event.get('error') if isinstance(event.get('error'), dict) else {}
+            failure.append(str(error.get('message') or event.get('message') or 'unknown error')[:400])
+
+    prompt = (build_prompt(board, history, feedback, situation, config.get('prompt_style', 'classic'))
+              + '\nDo not run any commands or use tools; answer from the position above.')
+    code, stderr = run_cli(args, prompt, control, on_event)
+    if failure or (code and not messages):
+        detail = failure[-1] if failure else ''
+        if any(word in detail.lower() for word in ('disconnected', 'timeout', 'overloaded')):
+            raise ApiError(f'{CLI_NAMES["codex"]}: {detail}', True)
+        raise cli_failure('codex', code, stderr, detail)
+    reasoning_tokens = number(usage.get('reasoning_output_tokens'))
+    tokens = {'prompt_tokens': int(number(usage.get('input_tokens'))),
+              'completion_tokens': int(number(usage.get('output_tokens')))}
+    if reasoning_tokens:
+        tokens['completion_tokens_details'] = {'reasoning_tokens': int(reasoning_tokens)}
+    return {'content': messages[-1] if messages else '', 'reasoning': clip_reasoning('\n\n'.join(reasoning.values())),
+            'usage': tokens, 'finish_reason': 'stop', 'model': config[side], 'id': None}
+
+
+class CliRouter:
+    """The real provider: claude-cli/* and codex-cli/* go to local CLIs, everything else to OpenRouter."""
+
+    def __init__(self, paths):
+        self.paths = dict(paths)
+
+    def available(self, kind):
+        return bool(self.paths.get(kind))
+
+    def models(self):
+        listed = []
+        for kind, names in CLI_MODELS.items():
+            if self.available(kind):
+                for name in names:
+                    listed.append({'id': f'{kind}-cli/{name}', 'name': f'{CLI_NAMES[kind]} · {name}',
+                                   'prompt_per_m': None, 'completion_per_m': None, 'context': None,
+                                   'reasoning': True, 'efforts': ['low', 'medium', 'high', 'xhigh', 'max']
+                                   if kind == 'claude' else ['minimal', 'low', 'medium', 'high', 'xhigh'],
+                                   'subscription': True})
+        return listed
+
+    def __call__(self, config, board, history, feedback, remaining, control, situation):
+        kind = cli_kind(config['white'] if board.turn else config['black'])
+        if kind == 'claude':
+            return claude_cli(self.paths['claude'], config, board, history, feedback, remaining, control, situation)
+        if kind == 'codex':
+            return codex_cli(self.paths['codex'], config, board, history, feedback, remaining, control, situation)
+        return openrouter(config, board, history, feedback, remaining, control, situation)
+
+
 def demo_provider(config, board, history, feedback, remaining, control, situation):
-    if control.event.wait(1.2):
-        raise Cancelled()
+    """Random legal mover that 'thinks out loud', so the reasoning view can be tried without a key."""
+    moves = list(board.legal_moves)
+    candidates = random.sample(moves, min(3, len(moves)))
+    lines = [f'{"White" if board.turn else "Black"} to move; {len(moves)} legal moves.',
+             'Candidates: ' + ', '.join(board.san(m) for m in candidates) + '.',
+             'I am a demo mover, so I will simply pick one at random.']
+    thought = ''
+    for line in lines:
+        if control.event.wait(.4):
+            raise Cancelled()
+        thought += line + '\n'
+        control.progress(thought, '')
     if situation.get('draw_offered') and random.random() < .5:
         reply = {'draw': 'accept'}
     else:
-        reply = {'move': random.choice(list(board.legal_moves)).uci()}
-    return {'content': json.dumps(reply), 'usage': {}, 'model': 'demo/random-legal'}
+        reply = {'move': random.choice(candidates).uci()}
+    return {'content': json.dumps(reply), 'reasoning': thought.strip(), 'usage': {}, 'model': 'demo/random-legal'}
 
 
 def parse_move(content, board):
@@ -623,6 +940,145 @@ def leaderboard(summaries):
     return sorted(table, key=lambda p: (p['elo'] is None, -(p['elo'] or 0), -p['rated'], p['key']))
 
 
+def find_stockfish(explicit=None, candidates=ENGINE_CANDIDATES):
+    """First executable Stockfish: --stockfish, $STOCKFISH_PATH, PATH, then common install folders."""
+    if explicit:
+        candidates = ()
+        options = (explicit,)
+    else:
+        options = (os.environ.get('STOCKFISH_PATH'), shutil.which('stockfish'), *candidates)
+    for path in options:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def eval_from_score(score):
+    """{cp, mate, white_win, label} from a White-POV chess.engine score (lichess win-chance curve)."""
+    mate = score.mate()
+    if mate is not None:
+        winning = mate > 0 or (mate == 0 and score > chess.engine.Cp(0))
+        return {'cp': None, 'mate': mate, 'white_win': 100.0 if winning else 0.0,
+                'label': ('M' if winning else '-M') + str(abs(mate))}
+    cp = score.score()
+    white_win = 50 + 50 * (2 / (1 + math.exp(-0.00368208 * cp)) - 1)
+    pawns = round(cp / 100, 1)
+    return {'cp': cp, 'mate': None, 'white_win': round(white_win, 1),
+            'label': '0.0' if pawns == 0 else f'{pawns:+.1f}'}
+
+
+def finished_eval(board):
+    """Evaluation of a finished position without asking the engine."""
+    outcome = board.outcome(claim_draw=False)
+    if outcome is None:
+        return None
+    if outcome.winner is None:
+        return {'cp': 0, 'mate': None, 'white_win': 50.0, 'label': '½-½'}
+    return {'cp': None, 'mate': 0, 'white_win': 100.0 if outcome.winner else 0.0, 'label': outcome.result()}
+
+
+class EvalService:
+    """One Stockfish process: background evaluation of the latest position plus on-demand lookups."""
+    THINK_SECONDS, CACHE_SIZE = .3, 5000
+
+    def __init__(self, path=None, factory=None, think=THINK_SECONDS):
+        self.factory = factory or (lambda: chess.engine.SimpleEngine.popen_uci(path))
+        self.think = think
+        self.engine = self.name = self.error = None
+        self.engine_lock = threading.Lock()
+        self.cache, self.cache_lock = OrderedDict(), threading.Lock()
+        self.wake = threading.Condition()
+        self.wanted = self.thread = None
+        self.listener = None  # callable(fen, result) after a background evaluation
+
+    def info(self):
+        return {'available': self.error is None, 'name': self.name, 'error': self.error}
+
+    def cached(self, fen):
+        with self.cache_lock:
+            return self.cache.get(fen)
+
+    def request(self, fen):
+        """Evaluate fen in the background (latest request wins); never blocks on the engine."""
+        if self.error or self.cached(fen):
+            return
+        with self.wake:
+            self.wanted = fen
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._loop, daemon=True)
+                self.thread.start()
+            self.wake.notify()
+
+    def _loop(self):
+        while True:
+            with self.wake:
+                while self.wanted is None:
+                    self.wake.wait()
+                fen, self.wanted = self.wanted, None
+            result = self.evaluate(fen)
+            listener = self.listener
+            if result and listener:
+                listener(fen, result)
+
+    def evaluate(self, fen):
+        """Cached or fresh evaluation; None if the position or the engine is unusable."""
+        hit = self.cached(fen)
+        if hit:
+            return hit
+        try:
+            board = chess.Board(fen)
+        except ValueError:
+            return None
+        result = finished_eval(board)
+        if result is None:
+            if self.error:
+                return None
+            with self.engine_lock:
+                result = self._analyse(board)
+            if result is None:
+                return None
+        with self.cache_lock:
+            self.cache[fen] = result
+            while len(self.cache) > self.CACHE_SIZE:
+                self.cache.popitem(last=False)
+        return result
+
+    def _analyse(self, board):
+        for attempt in (1, 2):  # one restart after a crash, then give up
+            try:
+                if self.engine is None:
+                    self.engine = self.factory()
+                    configure = getattr(self.engine, 'configure', None)
+                    if configure:
+                        try:
+                            configure({'Threads': 1, 'Hash': 64})
+                        except (chess.engine.EngineError, AttributeError, TypeError):
+                            pass
+                    self.name = (getattr(self.engine, 'id', None) or {}).get('name') or 'UCI engine'
+                info = self.engine.analyse(board, chess.engine.Limit(time=self.think))
+                return eval_from_score(info['score'].white())
+            except KeyError:
+                return None
+            except (chess.engine.EngineError, chess.engine.EngineTerminatedError, OSError, ValueError) as exc:
+                self._close_engine()
+                if attempt == 2 or isinstance(exc, (FileNotFoundError, PermissionError)):
+                    self.error = f'Stockfish unavailable ({type(exc).__name__}).'
+                    return None
+        return None
+
+    def _close_engine(self):
+        engine, self.engine = self.engine, None
+        if engine is not None:
+            try:
+                engine.quit()
+            except Exception:  # already dead
+                pass
+
+    def close(self):
+        with self.engine_lock:
+            self._close_engine()
+
+
 def json_objects(content):
     """JSON objects in a reply: the whole text, or objects embedded in prose/fences."""
     if not isinstance(content, str):
@@ -674,12 +1130,17 @@ def response_reply(response, board, situation):
 
 
 class Arena:
-    def __init__(self, directory, provider=openrouter, demo=False, catalog=None):
+    def __init__(self, directory, provider=openrouter, demo=False, catalog=None, evaluator=None):
         self.directory = Path(directory)
         self.provider = provider
         self.demo = demo
         self.catalog = catalog or ModelCatalog()
         self.library = GameLibrary(self.directory)
+        self.evaluator = evaluator
+        if evaluator is not None:
+            evaluator.listener = self._on_eval
+        self.thinking = None  # live reasoning of the LLM to move: {side, model, ply, text}
+        self.tournament = TournamentManager(self)
         self.lock = threading.RLock()
         # Wakes the worker while it waits for a human move, resignation or stop.
         self.turn_changed = threading.Condition(self.lock)
@@ -782,6 +1243,15 @@ class Arena:
             if not math.isfinite(value) or not low <= value <= high or not value.is_integer():
                 raise ValueError(f'{key} must be an integer from {low} to {high}.')
             config[key] = int(value)
+        stream = values.get('stream_reasoning', False)
+        if not isinstance(stream, bool):
+            raise ValueError('Invalid stream_reasoning setting; use true or false.')
+        config['stream_reasoning'] = stream
+        event = values.get('event')
+        if event is not None:
+            if not isinstance(event, str) or len(event) > 120 or any(ord(c) < 32 for c in event):
+                raise ValueError('Invalid event name.')
+            config['event'] = event
         takebacks = values.get('takebacks', True)
         if not isinstance(takebacks, bool):
             raise ValueError('Invalid takebacks setting; use true or false.')
@@ -791,12 +1261,18 @@ class Arena:
             raise ValueError('Invalid prompt style; use classic or rich.')
         config['prompt_style'] = style
         board, config['start_fen'] = self._start_board(values.get('start_fen'))
+        llm_models = [config[side] for side in SIDES if config[side + '_player'] == 'llm']
+        if isinstance(self.provider, CliRouter) and not self.demo:
+            for model in llm_models:
+                kind = cli_kind(model)
+                if kind and not self.provider.available(kind):
+                    raise ValueError(f'{model} needs the {CLI_NAMES[kind]} installed and logged in on this computer.')
         if not self.demo and values.get('skip_model_check') is not True:
             for side in SIDES:
-                if config[side + '_player'] == 'llm':
+                if config[side + '_player'] == 'llm' and not cli_kind(config[side]):
                     self.catalog.check(config[side], side)
-        needs_key = any(config[side + '_player'] == 'llm' for side in SIDES)
-        if (needs_key and not self.demo and self.provider is openrouter
+        needs_key = any(not cli_kind(model) for model in llm_models)
+        if (needs_key and not self.demo and (self.provider is openrouter or isinstance(self.provider, CliRouter))
                 and not os.environ.get('OPENROUTER_API_KEY', '').strip()):
             raise ValueError('LLM players need an OpenRouter API key. Add it in the New game tab.')
         return config, board
@@ -814,7 +1290,9 @@ class Arena:
         self.position_serial += 1
         self.turn_cancel = threading.Event()
         self.draw_offer = None
+        self.thinking = None
         self.stop_event = threading.Event()
+        self._evaluate_position()
         self._save()
         if self.storage_error:
             self.status, self.reason = 'interrupted', 'Cannot save game files.'
@@ -910,7 +1388,37 @@ class Arena:
                 return len(self.moves) - index, humans[0]
         return 0, 'Nothing to take back yet: you have not moved.'
 
-    def _commit_move(self, move, side, player, model, seconds, offer_draw=False, usage=None):
+    def _evaluate_position(self):
+        if self.evaluator is not None:
+            self.evaluator.request(self.board.fen())
+
+    def _on_eval(self, fen, result):
+        """Store a finished background evaluation on the move that produced the position."""
+        with self.lock:
+            for move in reversed(self.moves[-6:]):
+                if move.get('fen') == fen and 'eval' not in move:
+                    move['eval'] = {'cp': result['cp'], 'mate': result['mate']}
+                    self._save()
+                    break
+
+    def _progress_callback(self, serial, side, model):
+        def report(reasoning, content):
+            with self.lock:
+                if self.position_serial == serial and self.status == 'running' and reasoning:
+                    self.thinking = {'side': side, 'model': model, 'ply': len(self.moves) + 1,
+                                     'text': reasoning[-THINKING_TAIL:]}
+        return report
+
+    def move_reasoning(self, ply):
+        """Full reasoning text for move `ply` (1-based) of the current game."""
+        with self.lock:
+            if not isinstance(ply, int) or not 1 <= ply <= len(self.moves):
+                raise ValueError('No move with that number.')
+            move = self.moves[ply - 1]
+            return {'ply': ply, 'side': move['side'], 'model': move.get('model'), 'san': move['san'],
+                    'reasoning': move.get('reasoning', '')}
+
+    def _commit_move(self, move, side, player, model, seconds, offer_draw=False, usage=None, reasoning=None):
         """Push a move with its log entry (caller holds the lock). Returns its SAN."""
         san = self.board.san(move)
         self.board.push(move)
@@ -920,7 +1428,11 @@ class Arena:
             entry['usage'] = usage
         if offer_draw:
             entry['offer_draw'] = True
+        if reasoning:
+            entry['reasoning'] = reasoning
         self.moves.append(entry)
+        self.thinking = None
+        self._evaluate_position()
         self.position_serial += 1
         self.draw_offer = {'by': side, 'serial': self.position_serial} if offer_draw else None
         self.turn_started = time.monotonic()
@@ -973,6 +1485,8 @@ class Arena:
             self.deadline, self.turn_limit = None, None
             self.turn_started = time.monotonic()
             self.reason = f"{side} took back {' '.join(m['san'] for m in undone)}"
+            self.thinking = None
+            self._evaluate_position()
             self._save()
             self.turn_changed.notify_all()
             if reopen:
@@ -1038,6 +1552,7 @@ class Arena:
 
     def _finish(self, status, result, reason, kind):
         self.status, self.result, self.reason, self.end_kind = status, result, reason, kind
+        self.thinking = None
         self.deadline, self.turn_limit = None, None
         self._save()
 
@@ -1048,7 +1563,7 @@ class Arena:
         else:
             self._finish('finished', '1-0' if winner else '0-1', reason, kind)
 
-    def _request(self, board, history, feedback, deadline, situation, cancel):
+    def _request(self, board, history, feedback, deadline, situation, cancel, progress=None):
         if self.stop_event.is_set():
             raise Cancelled()
         if cancel.is_set():
@@ -1057,6 +1572,7 @@ class Arena:
             raise TimeoutError()
         result_queue = queue.Queue(maxsize=1)
         control = RequestControl()
+        control.on_progress = progress
 
         def call():
             try:
@@ -1132,6 +1648,8 @@ class Arena:
                              'draw_offered': self._pending_offer() == other}
                 serial = self.position_serial
                 cancel = self.turn_cancel = threading.Event()
+                progress = self._progress_callback(serial, side, model)
+                self.thinking = None
                 started = time.monotonic()
                 deadline = started + self.config['turn_seconds']
                 self.deadline, self.turn_limit = deadline, self.config['turn_seconds']
@@ -1143,7 +1661,7 @@ class Arena:
                 api_failure, api_retryable, retry_after = False, False, None
                 attempt_started = time.monotonic()
                 try:
-                    response = self._request(board, history, feedback, deadline, situation, cancel)
+                    response = self._request(board, history, feedback, deadline, situation, cancel, progress)
                     move, accepted, offered = response_reply(response, board, situation)
                 except Cancelled:
                     return
@@ -1183,7 +1701,8 @@ class Arena:
                         self._finish('finished', '1/2-1/2', f'Draw by agreement ({side} accepted)', 'agreement')
                         return
                     if move is not None:
-                        self._commit_move(move, side, 'llm', model, elapsed, offered, response.get('usage', {}))
+                        self._commit_move(move, side, 'llm', model, elapsed, offered, response.get('usage', {}),
+                                          response.get('reasoning'))
                         break
                     # Only transport/provider errors are API failures; malformed moves are forfeits.
                     is_api = api_failure
@@ -1205,7 +1724,7 @@ class Arena:
         game = chess.pgn.Game()
         if self.config.get('start_fen'):
             game.setup(chess.Board(self.config['start_fen']))
-        game.headers.update({'Event': 'Local LLM Chess' + (' (demo)' if self.demo else ''),
+        game.headers.update({'Event': self.config.get('event') or ('Local LLM Chess' + (' (demo)' if self.demo else '')),
                              'Site': 'Local', 'Date': datetime.now().strftime('%Y.%m.%d'),
                              'White': self.config.get('white', '?'), 'Black': self.config.get('black', '?'),
                              'Result': self.result})
@@ -1280,8 +1799,328 @@ class Arena:
                           'key_ready': self.demo or bool(os.environ.get('OPENROUTER_API_KEY', '').strip()),
                           'storage_error': self.storage_error,
                           'can_resume': self.status in ('interrupted', 'stopped') and self.game_id is not None,
-                          'svg': render_board(self.board, last, orientation)})
-            return state
+                          'svg': render_board(self.board, last, orientation),
+                          'thinking': dict(self.thinking) if self.thinking else None,
+                          'eval': self.evaluator.cached(self.board.fen()) if self.evaluator else None,
+                          'engine': self.evaluator.info() if self.evaluator else
+                          {'available': False, 'name': None, 'error': 'Stockfish not found'}})
+            # Reasoning can be long; polls carry a flag and /api/reasoning serves the text.
+            for move in state['moves']:
+                move['has_reasoning'] = bool(move.pop('reasoning', None))
+            for attempt in state['attempts']:
+                if isinstance(attempt.get('response'), dict):
+                    attempt['response'].pop('reasoning', None)
+        # Outside the arena lock: the tournament manager may hold its own lock while reading the arena.
+        state['tournament'] = self.tournament.brief()
+        return state
+
+
+def bracket_positions(size):
+    """Standard knockout seeding order: [1, 8, 4, 5, 2, 7, 3, 6] for 8, so top seeds meet last."""
+    positions = [1]
+    while len(positions) < size:
+        total = len(positions) * 2 + 1
+        positions = [seed for top in positions for seed in (top, total - top)]
+    return positions
+
+
+def match_label(matches, index):
+    return {1: 'Final', 2: f'Semifinal {index + 1}', 4: f'Quarterfinal {index + 1}'}.get(
+        matches, f'Round of {matches * 2}, match {index + 1}')
+
+
+class TournamentManager:
+    """A single-elimination bracket of LLMs, played one game at a time on the arena.
+
+    Lock order is always manager -> arena; the arena never calls into the manager while
+    holding its own lock.
+    """
+
+    def __init__(self, arena):
+        self.arena = arena
+        self.lock = threading.RLock()
+        self.state = None
+        self.runner = None
+        self.directory = Path(arena.directory) / 'tournaments'
+        self._load_latest()
+
+    # ----- persistence -----
+    def _save(self):
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            path = self.directory / f"{self.state['id']}.json"
+            temp = path.with_suffix('.json.tmp')
+            temp.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding='utf-8')
+            temp.replace(path)
+        except OSError as exc:
+            self.state['message'] = f'Could not save the tournament ({type(exc).__name__}).'
+
+    def _load_latest(self):
+        try:
+            paths = sorted((p for p in self.directory.glob('*.json') if GAME_ID_RE.fullmatch(p.stem)), reverse=True)
+        except OSError:
+            return
+        for path in paths:
+            try:
+                state = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(state, dict) and state.get('id') == path.stem and isinstance(state.get('rounds'), list):
+                if state.get('status') == 'running':
+                    state['status'] = 'paused'
+                    state['message'] = 'The app restarted. Press Continue to carry on.'
+                self.state = state
+                return
+
+    # ----- views -----
+    def view(self):
+        with self.lock:
+            return copy.deepcopy(self.state)
+
+    def _key(self, seed):
+        return next((p['key'] for p in self.state['participants'] if p['seed'] == seed), None)
+
+    def brief(self):
+        with self.lock:
+            if not self.state:
+                return None
+            current = None
+            for rnd in self.state['rounds']:
+                for match in rnd:
+                    for game in match['games']:
+                        if game['result'] is None and game.get('label'):
+                            current = game['label']
+            return {'id': self.state['id'], 'name': self.state['name'], 'status': self.state['status'],
+                    'message': self.state['message'], 'current': current,
+                    'champion': self._key(self.state['champion']) if self.state['champion'] else None}
+
+    # ----- control -----
+    def start(self, values):
+        with self.lock:
+            if self.state and self.state['status'] == 'running':
+                raise ValueError('A tournament is already running. Pause or abandon it first.')
+            with self.arena.lock:
+                if self.arena.worker and self.arena.worker.is_alive():
+                    raise ValueError('Stop the current game before starting a tournament.')
+            raw = values.get('participants')
+            if not isinstance(raw, list) or not 2 <= len(raw) <= 16:
+                raise ValueError('Choose between 2 and 16 participants.')
+            participants, keys = [], set()
+            for seed, item in enumerate(raw, 1):
+                if not isinstance(item, dict):
+                    raise ValueError(f'Participant {seed} is invalid.')
+                model, effort = str(item.get('model', '')).strip(), item.get('effort', 'default')
+                if not model or len(model) > 200 or any(ord(c) < 32 for c in model):
+                    raise ValueError(f'Participant {seed} needs a model ID.')
+                if effort not in REASONING_EFFORTS:
+                    raise ValueError(f'Invalid reasoning effort for participant {seed}.')
+                key = model + (f' ({effort})' if effort != 'default' else '')
+                if key in keys:
+                    raise ValueError(f'{key} is listed twice.')
+                keys.add(key)
+                participants.append({'seed': seed, 'model': model, 'effort': effort, 'key': key})
+            per_match = values.get('games_per_match', 1)
+            if per_match not in (1, 2):
+                raise ValueError('games_per_match must be 1 or 2.')
+            settings = {k: values[k] for k in ('turn_seconds', 'max_tokens', 'max_moves', 'prompt_style',
+                                               'stream_reasoning') if k in values}
+            settings.setdefault('max_moves', 150)
+            config = None
+            for entry in participants:  # same checks as a game: API key, CLI availability, settings
+                config, _ = self.arena._parse_config(dict(settings, white=entry['model'], black_player='human',
+                                                          skip_model_check=True))
+            settings = {k: config[k] for k in ('turn_seconds', 'max_tokens', 'max_moves', 'prompt_style', 'stream_reasoning')}
+            if not self.arena.demo and values.get('skip_model_check') is not True:
+                for entry in participants:
+                    if not cli_kind(entry['model']):
+                        self.arena.catalog.check(entry['model'], f"participant {entry['seed']}")
+            size = 1 << (len(participants) - 1).bit_length()
+            positions = [seed if seed <= len(participants) else None for seed in bracket_positions(size)]
+            rounds, matches = [], size // 2
+            while matches >= 1:
+                rounds.append([{'id': f'R{len(rounds) + 1}M{i + 1}', 'label': match_label(matches, i),
+                                'a': positions[2 * i] if not rounds else None,
+                                'b': positions[2 * i + 1] if not rounds else None,
+                                'games': [], 'score': None, 'winner': None} for i in range(matches)])
+                matches //= 2
+            name = str(values.get('name') or '').strip()[:60] or f'Knockout of {len(participants)}'
+            self.state = {'id': datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(3),
+                          'name': name, 'status': 'running', 'message': '', 'games_per_match': per_match,
+                          'settings': settings, 'participants': participants, 'rounds': rounds, 'champion': None}
+            for index, match in enumerate(rounds[0]):
+                if match['a'] is None or match['b'] is None:  # bye for a top seed
+                    self._set_winner(0, index, match['a'] or match['b'])
+            self._save()
+            self._spawn()
+
+    def pause(self):
+        with self.lock:
+            if not self.state or self.state['status'] != 'running':
+                raise ValueError('No tournament is running.')
+            self.state['status'] = 'paused'
+            self.state['message'] = 'Paused. The current game is played to the end first.'
+            self._save()
+
+    def resume(self):
+        with self.lock:
+            if not self.state or self.state['status'] != 'paused':
+                raise ValueError('There is no paused tournament to continue.')
+            if not (self.runner and self.runner.is_alive()):
+                with self.arena.lock:
+                    if self.arena.worker and self.arena.worker.is_alive():
+                        raise ValueError('Stop the current game before continuing the tournament.')
+            self.state['status'], self.state['message'] = 'running', ''
+            self._save()
+            self._spawn()
+
+    def abandon(self):
+        with self.lock:
+            if not self.state or self.state['status'] in ('finished', 'abandoned'):
+                raise ValueError('No tournament to abandon.')
+            playing = self.runner and self.runner.is_alive()
+            self.state['status'], self.state['message'] = 'abandoned', 'Abandoned.'
+            self._save()
+        if playing:
+            self.arena.stop()
+
+    # ----- bracket logic -----
+    def _set_winner(self, r, i, seed):
+        rounds = self.state['rounds']
+        rounds[r][i]['winner'] = seed
+        if r + 1 < len(rounds):
+            rounds[r + 1][i // 2]['a' if i % 2 == 0 else 'b'] = seed
+        else:
+            self.state['champion'] = seed
+
+    def _next_job(self):
+        """(round, match, game) to play next, creating the game entry if needed; None when done."""
+        for r, rnd in enumerate(self.state['rounds']):
+            for i, match in enumerate(rnd):
+                if match['winner'] is not None or match['a'] is None or match['b'] is None:
+                    continue
+                for game in match['games']:
+                    if game['result'] is None:
+                        return r, i, game
+                regular = [g for g in match['games'] if not g['armageddon']]
+                if len(regular) < self.state['games_per_match']:
+                    first = len(regular) % 2 == 0
+                    white, black = (match['a'], match['b']) if first else (match['b'], match['a'])
+                    game = {'white': white, 'black': black, 'armageddon': False,
+                            'label': f"{match['label']} · Game {len(regular) + 1}"}
+                else:  # tied: Armageddon, the lower seed (higher number) plays Black with draw odds
+                    white, black = sorted((match['a'], match['b']))
+                    game = {'white': white, 'black': black, 'armageddon': True, 'label': f"{match['label']} · Armageddon"}
+                game.update({'game_id': None, 'result': None, 'note': ''})
+                match['games'].append(game)
+                return r, i, game
+        return None
+
+    def _decide(self, r, i):
+        match = self.state['rounds'][r][i]
+        a, b = match['a'], match['b']
+        regular = [g for g in match['games'] if not g['armageddon'] and g['result']]
+        if len(regular) < self.state['games_per_match']:
+            return
+        points = {a: 0.0, b: 0.0}
+        for game in regular:
+            white_points = WHITE_SCORE[game['result']]
+            points[game['white']] += white_points
+            points[game['black']] += 1 - white_points
+        match['score'] = [points[a], points[b]]
+        armageddon = [g for g in match['games'] if g['armageddon'] and g['result']]
+        if armageddon:
+            game = armageddon[-1]
+            self._set_winner(r, i, game['white'] if game['result'] == '1-0' else game['black'])
+        elif points[a] != points[b]:
+            self._set_winner(r, i, a if points[a] > points[b] else b)
+
+    def _apply(self, r, i, game, record):
+        """Record a finished game, or pause the tournament when it ended without a result."""
+        state = self.state
+        if record['status'] == 'finished' and record['result'] in WHITE_SCORE:
+            game['result'], game['note'] = record['result'], record['reason']
+        elif record['status'] == 'interrupted' and record.get('end_kind') == 'cap':
+            game['result'], game['note'] = '1/2-1/2', 'Move cap reached; counted as a draw.'
+        else:
+            if state['status'] != 'abandoned':
+                state['status'] = 'paused'
+                state['message'] = (f"{game['label']} was {record['status']}: {record['reason']} "
+                                    'Fix the cause, then press Continue to resume that game.')
+            self._save()
+            return
+        self._decide(r, i)
+        self._save()
+
+    def _game_values(self, game):
+        seeds = {p['seed']: p for p in self.state['participants']}
+        white, black = seeds[game['white']], seeds[game['black']]
+        return dict(self.state['settings'], white_player='llm', black_player='llm',
+                    white=white['model'], white_reasoning=white['effort'],
+                    black=black['model'], black_reasoning=black['effort'], takebacks=False,
+                    skip_model_check=True, event=f"{self.state['name']} · {game['label']}"[:120])
+
+    # ----- runner -----
+    def _spawn(self):
+        if not (self.runner and self.runner.is_alive()):
+            self.runner = threading.Thread(target=self._run, daemon=True)
+            self.runner.start()
+
+    def _run(self):
+        while True:
+            with self.lock:
+                state = self.state
+                if not state or state['status'] != 'running':
+                    return
+                job = self._next_job()
+                if job is None:
+                    if state['champion'] is not None:
+                        state['status'] = 'finished'
+                        state['message'] = f"{self._key(state['champion'])} wins {state['name']}."
+                    else:
+                        state['status'], state['message'] = 'paused', 'The bracket has no playable match.'
+                    self._save()
+                    return
+                r, i, game = job
+                game_id = game['game_id']
+                values = None if game_id else self._game_values(game)
+                self._save()
+            try:
+                if game_id:
+                    self.arena.resume(game_id)
+                else:
+                    self.arena.start(values)
+                    with self.lock:
+                        game['game_id'] = self.arena.game_id
+                        self._save()
+            except ValueError as exc:
+                with self.lock:
+                    finished = None
+                    if game_id:
+                        try:
+                            finished = self.arena.library.load(game_id)
+                        except ValueError:
+                            pass
+                    if finished and finished.get('status') == 'finished':
+                        self._apply(r, i, game, finished)  # it ended before the app could record it
+                        continue
+                    if state['status'] == 'running':
+                        state['status'], state['message'] = 'paused', f'Could not start {game["label"]}: {exc}'
+                        self._save()
+                    return
+            while True:
+                worker = self.arena.worker
+                if worker is None or not worker.is_alive():
+                    break
+                worker.join(.25)
+            with self.lock:
+                with self.arena.lock:
+                    record = {'id': self.arena.game_id, 'status': self.arena.status, 'result': self.arena.result,
+                              'end_kind': self.arena.end_kind, 'reason': self.arena.reason}
+                if record['id'] != game['game_id']:
+                    state['status'], state['message'] = 'paused', 'Another game replaced the tournament game.'
+                    self._save()
+                    return
+                self._apply(r, i, game, record)
 
 
 HTML = r'''<!doctype html>
@@ -1336,14 +2175,23 @@ details.adv{margin-top:14px;border-top:1px solid var(--border);padding-top:12px}
 .banner{padding:8px 12px;border:1px solid var(--border);border-radius:10px;background:var(--panel2);font-size:13px}
 .tablewrap{max-height:320px;overflow:auto;border:1px solid var(--border);border-radius:10px;margin-top:10px}.tablewrap th{position:sticky;top:0;background:var(--panel);white-space:nowrap}
 tr.click{cursor:pointer}tr.click:hover td,tr.click:focus-visible td{background:var(--panel2)}.moves .clickable{cursor:pointer}.moves .clickable:hover{background:var(--panel2)}
+.boardrow{display:flex;gap:8px;align-items:stretch}.boardrow #board{flex:1;min-width:0}
+.evalbar{position:relative;width:24px;flex:none;border-radius:6px;overflow:hidden;background:#3a3a3a;border:1px solid var(--border)}.evalbar .fill{position:absolute;left:0;right:0;bottom:0;height:50%;background:#f1f1ec;transition:height .45s ease}.evalbar.flipped .fill{top:0;bottom:auto}
+.evalbar span{position:absolute;left:0;right:0;text-align:center;font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;padding:4px 0}.evalbar span.low{bottom:0}.evalbar span.high{top:0}.evalbar span.on-white{color:#222}.evalbar span.on-black{color:#eee}
+.chips{display:flex;gap:6px;margin-left:auto}.chip{font-size:12px;padding:5px 10px;border-radius:20px}.chip[aria-pressed=true]{background:var(--accent);color:var(--accent-text);border-color:transparent}
+.thinking{border:1px solid var(--border);border-radius:12px;background:var(--panel);padding:10px 12px}.thinking h3{text-transform:none;letter-spacing:0;font-size:13px}.thinking pre{margin:8px 0 0;max-height:260px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--text)}
+.entrants{display:grid;gap:8px;margin-top:12px}.entrant{display:grid;grid-template-columns:30px minmax(0,1fr) 112px 34px;gap:6px;align-items:center}.entrant input,.entrant select{margin-top:0}.entrant button{padding:8px 0}
+.bracket{display:flex;gap:14px;overflow-x:auto;padding-bottom:6px;margin-top:12px}.round{display:flex;flex-direction:column;justify-content:space-around;gap:10px;min-width:190px}
+.mcard{border:1px solid var(--border);border-radius:10px;background:var(--panel2);font-size:13px}.mcard.current{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}.mcard .ent{display:flex;justify-content:space-between;gap:8px;padding:6px 9px;overflow-wrap:anywhere}.mcard .ent+.ent{border-top:1px solid var(--border)}.mcard .ent.win{font-weight:650}.mcard .ent.lose{color:var(--muted)}.mcard .games{padding:4px 9px 7px;font-size:11px;display:flex;gap:8px;flex-wrap:wrap}
+.champion{padding:14px;border-radius:12px;background:var(--offer-bg);border:1px solid var(--offer-border);color:var(--offer-text);font-size:16px;font-weight:650;margin-top:10px}
 @media(max-width:860px){.wrap{padding:14px}.layout{grid-template-columns:1fr}.sides{grid-template-columns:1fr}body.setup .side-col{order:-1}}
 </style>
 <div class="wrap"><header><h1>LLM Chess Arena</h1><span class="tag" id="mode">LOCAL</span></header>
 <main class="layout">
 <section class="board-col" aria-label="Game board">
-<div class="statusline" aria-live="polite"><b id="status">Ready</b><span id="reason">Connecting…</span></div>
+<div class="statusline" aria-live="polite"><b id="status">Ready</b><span id="reason">Connecting…</span><div class="chips"><button type="button" class="chip" id="chipReasoning" aria-pressed="true" title="Show the models' reasoning">Reasoning</button><button type="button" class="chip" id="chipEval" aria-pressed="false" hidden title="Stockfish evaluation bar">Eval bar</button></div></div>
 <div class="pcard" id="topCard"><div class="pc-main"><span class="dot"></span><div><span class="pc-name">Black</span><span class="pc-sub"></span></div></div><div class="pc-clock"></div></div>
-<div id="board" aria-label="Chessboard"></div>
+<div class="boardrow"><div class="evalbar" id="evalBar" hidden><div class="fill" id="evalFill"></div><span id="evalLabel"></span></div><div id="board" aria-label="Chessboard"></div></div>
 <div class="pcard" id="bottomCard"><div class="pc-main"><span class="dot"></span><div><span class="pc-name">White</span><span class="pc-sub"></span></div></div><div class="pc-clock"></div></div>
 <div class="play" id="playBar" hidden>
 <div class="offer" id="offerBanner" role="status" hidden><span id="offerText"></span><button type="button" class="primary" id="acceptDraw">Accept draw</button><button type="button" id="declineDraw">Decline</button></div>
@@ -1352,12 +2200,13 @@ tr.click{cursor:pointer}tr.click:hover td,tr.click:focus-visible td{background:v
 <form id="moveForm"><input id="typed" autocomplete="off" spellcheck="false" maxlength="16" placeholder="e4, Nf3, O-O or e7e8q" aria-label="Type your move"><button class="primary" type="submit">Play</button></form>
 <label class="check" id="offerRow"><input type="checkbox" id="offerDraw"> Offer a draw with my move</label></div>
 <div class="controls" id="controls" hidden><button type="button" id="takeback">Take back</button><button type="button" class="danger" id="resign">Resign</button></div>
-<div class="replaybar" id="replayBar" hidden><button type="button" id="rpFirst" aria-label="First position">⏮</button><button type="button" id="rpPrev" aria-label="Previous move">◀</button><span id="rpPos">0 / 0</span><button type="button" id="rpNext" aria-label="Next move">▶</button><button type="button" id="rpLast" aria-label="Last position">⏭</button><button type="button" class="primary" id="rpResume" hidden>Resume game</button><button type="button" id="rpClose">Close replay</button></div>
+<div class="replaybar" id="replayBar" hidden><button type="button" id="rpFirst" aria-label="First position">⏮</button><button type="button" id="rpPrev" aria-label="Previous move">◀</button><span id="rpPos">0 / 0</span><button type="button" id="rpNext" aria-label="Next move">▶</button><button type="button" id="rpLast" aria-label="Last position">⏭</button><button type="button" id="rpAuto" aria-pressed="false">Autoplay</button><select id="rpSpeed" aria-label="Autoplay speed" style="width:auto;margin-top:0"><option value="500">0.5 s/move</option><option value="1000" selected>1 s/move</option><option value="2000">2 s/move</option></select><button type="button" class="primary" id="rpResume" hidden>Resume game</button><button type="button" id="rpClose">Close replay</button></div>
 <div class="banner" id="liveBanner" hidden>A live game is still running. <button type="button" class="link" id="toLive">Back to live game</button></div>
+<section class="thinking" id="thinkBox" hidden><h3 id="thinkTitle">Reasoning</h3><pre id="thinkText"></pre></section>
 <div class="notice" id="playNotice" role="alert"></div>
 </section>
 <aside class="side-col">
-<nav class="tabs" role="tablist" aria-label="Panels"><button type="button" role="tab" data-view="game" id="tabGame">Game</button><button type="button" role="tab" data-view="setup" id="tabSetup">New game</button><button type="button" role="tab" data-view="library" id="tabLibrary">Library</button></nav>
+<nav class="tabs" role="tablist" aria-label="Panels"><button type="button" role="tab" data-view="game" id="tabGame">Game</button><button type="button" role="tab" data-view="setup" id="tabSetup">New game</button><button type="button" role="tab" data-view="tournament" id="tabTournament">Tournament</button><button type="button" role="tab" data-view="library" id="tabLibrary">Library</button></nav>
 <section class="panel" id="setupPanel" hidden>
 <div class="row spread"><h2>New game</h2></div>
 <div class="row presets" role="group" aria-label="Quick setups"><button type="button" data-preset="white">Play White vs LLM</button><button type="button" data-preset="black">Play Black vs LLM</button><button type="button" data-preset="llm">LLM vs LLM</button><button type="button" data-preset="hot">Two players</button></div>
@@ -1379,6 +2228,7 @@ tr.click{cursor:pointer}tr.click:hover td,tr.click:focus-visible td{background:v
 <label id="tokensRow">Tokens per request<input id="max_tokens" type="number" value="8192" min="64" max="32768" required></label>
 <label id="promptRow" class="full">Prompt style<select id="prompt_style"><option value="rich" selected>Rich: board diagram and numbered moves (recommended)</option><option value="classic">Classic: same prompt as v1.0–v1.3, for comparing with older games</option></select></label>
 <label class="full">Start position (FEN, optional)<input id="start_fen" maxlength="100" placeholder="Leave empty for the standard starting position" autocomplete="off" spellcheck="false"></label>
+<label class="check full" id="streamRow"><input type="checkbox" id="stream_reasoning" checked> Stream reasoning live (OpenRouter models; the Claude and Codex CLIs always stream)</label>
 <label class="check full" id="takebacksRow"><input type="checkbox" id="takebacks" checked> Allow takebacks</label></div>
 <p class="hint">Higher reasoning effort usually needs more tokens and a longer turn. LLM retries share one turn deadline. Claimable draws are accepted automatically.</p></details>
 <div class="row" style="margin-top:16px"><button class="primary" id="startBtn" type="submit">Start game</button><button type="button" id="anywayBtn" hidden>Start anyway</button><span class="hint" id="fenNote" hidden>Starts from the custom position in Advanced settings.</span></div>
@@ -1386,12 +2236,26 @@ tr.click{cursor:pointer}tr.click:hover td,tr.click:focus-visible td{background:v
 </section>
 <section class="panel" id="gamePanel" hidden>
 <div class="result" id="resultBox" hidden><b id="resultTitle"></b><p id="resultReason"></p><div class="row"><button class="primary" type="button" id="rematch">Rematch</button><button type="button" id="rematchSwap">Rematch, swap colours</button><button type="button" id="newSetup">New setup</button><button type="button" id="resumeBtn" hidden>Resume game</button></div></div>
+<p class="hint" id="eventLine" hidden style="margin:0 0 10px"></p>
 <div class="row spread"><h2>Moves</h2><button type="button" id="stop" hidden>Stop game</button></div>
 <div class="moves" id="moves" aria-label="Move list"></div>
 <div class="totals" id="totals"></div>
-<div class="row" style="margin-top:12px"><button type="button" id="pgn">Download PGN</button><button type="button" id="json">Download JSON</button></div>
+<div class="row" style="margin-top:12px"><button type="button" id="reviewBtn">Replay step by step</button><button type="button" id="pgn">Download PGN</button><button type="button" id="json">Download JSON</button></div>
 <details class="adv"><summary>LLM requests (<span id="reqCount">0</span>)</summary><div class="reqwrap"><table><thead><tr><th>Ply</th><th>Side</th><th>Try</th><th>Time</th><th>Tokens</th><th>Credits</th><th>Result</th></tr></thead><tbody id="reqRows"></tbody></table></div></details>
 <div class="notice" id="gameNotice" role="alert"></div>
+</section>
+<section class="panel" id="tournamentPanel" hidden>
+<div id="tnSetup"><h2>Knockout tournament</h2>
+<p class="hint">Pick 2 to 16 LLMs. They play a single-elimination bracket on the main board, one game at a time, until one champion is left. Seeds follow the list order.</p>
+<label>Name<input id="tnName" maxlength="60" placeholder="Knockout of N"></label>
+<div class="entrants" id="entrants"></div>
+<div class="row" style="margin-top:8px"><button type="button" id="tnAdd">Add participant</button><button type="button" id="tnShuffle">Shuffle seeds</button></div>
+<div class="grid2"><label>Games per match<select id="tnGames"><option value="1">1 game, Armageddon if drawn</option><option value="2">2 games with colours swapped, Armageddon if tied</option></select></label><label>Move cap per game (0 = none)<input id="tnCap" type="number" value="150" min="0" max="1000"></label></div>
+<p class="hint">Armageddon is one extra game where a draw counts as a win for Black; the lower seed plays Black. A game that reaches the move cap counts as a draw. Turn time, tokens, prompt style and live reasoning come from New game, Advanced settings.</p>
+<div class="row" style="margin-top:12px"><button class="primary" type="button" id="tnStart">Start tournament</button></div></div>
+<div id="tnLive" hidden><div class="row spread"><h2 id="tnTitle"></h2><div class="row"><button type="button" id="tnPause">Pause after this game</button><button type="button" class="primary" id="tnContinue">Continue</button><button type="button" class="danger" id="tnAbandon">Abandon</button><button type="button" id="tnNew">New tournament</button></div></div>
+<p class="hint" id="tnStatus"></p><div class="champion" id="tnChampion" hidden></div><div class="bracket" id="bracket" aria-label="Bracket"></div></div>
+<div class="notice" id="tnNotice" role="alert"></div>
 </section>
 <section class="panel" id="libraryPanel" hidden>
 <div id="replayBox" hidden style="margin-bottom:18px"><div class="row spread"><h2 id="replayTitle">Replay</h2><button type="button" class="link" id="rpClose2">Close replay</button></div><p class="hint" id="replayMeta"></p><div class="moves" id="replayMoves" aria-label="Replay moves"></div></div>
@@ -1414,20 +2278,23 @@ async function api(path,body){const r=await fetch(path,{method:body===undefined?
 async function refresh(){try{render(await(await api('/api/state')).json());}catch(e){}}
 function player(side){return document.querySelector('input[name="'+side+'_player"]:checked').value;}
 function setPlayer(side,value){document.querySelector('input[name="'+side+'_player"][value="'+value+'"]').checked=true;}
-function needsKey(){return SIDES.some(s=>player(s)==='llm');}
+const isCli=id=>/^(claude|codex)-cli\//.test((id||'').trim());
+function needsKey(){return SIDES.some(s=>player(s)==='llm'&&!isCli($(s).value));}
 function money(v){return v===null||v===undefined?'?':v===0?'free':'$'+(v<1?v.toFixed(3):v.toFixed(2));}
 function modelHint(side){const id=$(side).value.trim(),m=catalog.get(id)||catalog.get(id.split(':')[0]),sel=$(side+'_reasoning');let text='';
-if(m)text=m.name+' · '+money(m.prompt_per_m)+' in / '+money(m.completion_per_m)+' out per 1M tokens'+(m.context?' · '+Math.round(m.context/1000)+'k context':'')+(m.reasoning?' · reasoning':' · no reasoning controls');
+if(m&&m.subscription)text=m.name+' · uses your subscription login on this computer; no OpenRouter key or credits';
+else if(m)text=m.name+' · '+money(m.prompt_per_m)+' in / '+money(m.completion_per_m)+' out per 1M tokens'+(m.context?' · '+Math.round(m.context/1000)+'k context':'')+(m.reasoning?' · reasoning':' · no reasoning controls');
+else if(isCli(id))text='Needs the '+(id.trim().startsWith('claude')?'Claude Code CLI (claude)':'Codex CLI (codex)')+' installed and logged in on this computer.';
 else if(id&&catalog.size)text='Not in OpenRouter\'s model list. Check the ID.';else if(id&&catalogError)text=catalogError;
 say(side+'Hint',text);for(const o of sel.options)o.disabled=!!(m&&o.value!=='default'&&(!m.reasoning||(m.efforts&&!m.efforts.includes(o.value))));if(sel.selectedOptions[0]&&sel.selectedOptions[0].disabled)sel.value='default';}
 function syncSetup(){for(const side of SIDES){const human=player(side)==='human';$(side+'ModelRow').hidden=human;$(side+'ReasoningRow').hidden=human;$(side+'HumanNote').hidden=!human;$(side).required=!human;modelHint(side);}
-const llm=needsKey(),human=SIDES.some(s=>player(s)==='human');for(const id of ['llmSecondsRow','tokensRow','promptRow'])$(id).hidden=!llm;for(const id of ['humanSecondsRow','takebacksRow'])$(id).hidden=!human;$('fenNote').hidden=!$('start_fen').value.trim();keyUI();}
+const llm=needsKey(),human=SIDES.some(s=>player(s)==='human');for(const id of ['llmSecondsRow','tokensRow','promptRow','streamRow'])$(id).hidden=!SIDES.some(s=>player(s)==='llm');for(const id of ['humanSecondsRow','takebacksRow'])$(id).hidden=!human;$('fenNote').hidden=!$('start_fen').value.trim();keyUI();}
 function keyUI(){const s=current;if(!s)return;const need=!s.demo&&needsKey();$('keyForm').hidden=!need||(s.key_ready&&!keyEditing);$('keyReady').hidden=!need||!s.key_ready||keyEditing;$('startBtn').disabled=!s.can_start||(need&&!s.key_ready);}
 async function loadCatalog(){try{const d=await(await api('/api/models')).json();catalogError=d.error;catalog=new Map(d.models.map(m=>[m.id,m]));$('modelList').replaceChildren(...d.models.map(m=>{const o=document.createElement('option');o.value=m.id;o.label=m.name;return o;}));}catch(e){catalogError='Model list unavailable.';}for(const side of SIDES)modelHint(side);}
 function initForm(s){const c=s.config;for(const side of SIDES){if(c[side+'_player'])setPlayer(side,c[side+'_player']);if(c[side+'_player']==='llm'&&c[side])$(side).value=c[side];else if(s.demo)$(side).value='demo/random-legal';if(c[side+'_reasoning'])$(side+'_reasoning').value=c[side+'_reasoning'];}
-for(const k of NUMS)if(c[k]!==undefined)$(k).value=c[k];if(c.takebacks!==undefined)$('takebacks').checked=c.takebacks;if(c.prompt_style)$('prompt_style').value=c.prompt_style;if('start_fen' in c)$('start_fen').value=c.start_fen||'';syncSetup();}
-function setupBody(){const b={takebacks:$('takebacks').checked,prompt_style:$('prompt_style').value,start_fen:$('start_fen').value.trim()};for(const side of SIDES){b[side+'_player']=player(side);b[side]=$(side).value.trim();b[side+'_reasoning']=$(side+'_reasoning').value;}for(const k of NUMS)b[k]=$(k).value;return b;}
-function rematchBody(swap){const c=current.config,b={takebacks:c.takebacks!==false,prompt_style:c.prompt_style||'classic',start_fen:c.start_fen||'',skip_model_check:true};for(const k of NUMS)b[k]=c[k];
+for(const k of NUMS)if(c[k]!==undefined)$(k).value=c[k];if(c.takebacks!==undefined)$('takebacks').checked=c.takebacks;if(c.stream_reasoning!==undefined)$('stream_reasoning').checked=c.stream_reasoning;if(c.prompt_style)$('prompt_style').value=c.prompt_style;if('start_fen' in c)$('start_fen').value=c.start_fen||'';syncSetup();}
+function setupBody(){const b={stream_reasoning:$('stream_reasoning').checked,takebacks:$('takebacks').checked,prompt_style:$('prompt_style').value,start_fen:$('start_fen').value.trim()};for(const side of SIDES){b[side+'_player']=player(side);b[side]=$(side).value.trim();b[side+'_reasoning']=$(side+'_reasoning').value;}for(const k of NUMS)b[k]=$(k).value;return b;}
+function rematchBody(swap){const c=current.config,b={stream_reasoning:!!c.stream_reasoning,takebacks:c.takebacks!==false,prompt_style:c.prompt_style||'classic',start_fen:c.start_fen||'',skip_model_check:true};for(const k of NUMS)b[k]=c[k];
 for(const side of SIDES){const from=swap?(side==='white'?'black':'white'):side;b[side+'_player']=c[from+'_player']||'llm';if(b[side+'_player']==='llm'){b[side]=c[from];b[side+'_reasoning']=c[from+'_reasoning']||'default';}}return b;}
 async function startGame(body,noticeId){say(noticeId,'');$('anywayBtn').hidden=true;try{await api('/api/start',body);if(replay)closeReplay();view='game';say('playNotice','');await refresh();}catch(e){say(noticeId,e.message);if(e.code==='unknown_model'){pendingBody=Object.assign({},body,{skip_model_check:true});$('anywayBtn').hidden=noticeId!=='setupNotice';}}}
 function squareOf(el){const rect=el&&el.closest?el.closest('rect.square'):null;return rect?[...rect.classList].find(c=>/^[a-h][1-8]$/.test(c))||null:null;}
@@ -1450,7 +2317,48 @@ for(let i=0;i<cells.length;i+=2){const n=document.createElement('div');n.classNa
 for(const move of [cells[i],cells[i+1]]){const d=document.createElement('div');if(move){const index=moves.indexOf(move);d.textContent=move.san+(move.offer_draw?' (=)':'');d.title=(move.model||'')+' · '+move.uci+(move.offer_draw?' · draw offered':'');const t=document.createElement('small');t.textContent=(typeof move.seconds==='number'?move.seconds.toFixed(1):'?')+'s';d.append(t);if(index===highlight)d.classList.add('last');
 if(onPick){d.classList.add('clickable');d.tabIndex=0;d.onclick=()=>onPick(index+1);d.onkeydown=e=>{if(e.key==='Enter')onPick(index+1);};}}else d.textContent=i===0&&first?'…':'';box.append(d);}}
 const mark=box.querySelector('.last');if(onPick&&mark)mark.scrollIntoView({block:'nearest'});else if(!onPick)box.scrollTop=box.scrollHeight;}
-function renderMoves(s){const signature=JSON.stringify(s.moves);if(signature===lastMoves)return;lastMoves=signature;fillMoves($('moves'),s.moves,s.config.start_fen,s.id?'No moves yet.':'Moves will appear here.',s.moves.length-1,null);}
+let selectedPly=null,lastGameId=null,reasoningCache={},lastTourney='',tourney=null,tnEditing=false,entrants=[{model:'',effort:'default'},{model:'',effort:'default'}];
+let prefs={reasoning:true,evalHuman:false,evalAuto:true};try{Object.assign(prefs,JSON.parse(localStorage.getItem('llmchess.view')||'{}'));}catch(e){}
+function savePrefs(){try{localStorage.setItem('llmchess.view',JSON.stringify(prefs));}catch(e){}}
+function pickMove(ply){selectedPly=selectedPly===ply?null:ply;lastMoves='';if(current)render(current);}
+function renderMoves(s){const signature=JSON.stringify(s.moves)+':'+selectedPly;if(signature===lastMoves)return;lastMoves=signature;fillMoves($('moves'),s.moves,s.config.start_fen,s.id?'No moves yet.':'Moves will appear here.',selectedPly?selectedPly-1:s.moves.length-1,s.moves.length?pickMove:null);}
+const NO_REASONING='No reasoning was returned for this move. Many models keep their reasoning hidden; try a reasoning model or set a reasoning effort.';
+const hasLlm=c=>!!c&&(c.white_player!=='human'||c.black_player!=='human');
+const humanGame=()=>replay?[replay.record.config.white_player,replay.record.config.black_player].includes('human'):!!current&&Object.values(current.player_types).includes('human');
+function setThink(title,text,live){say('thinkTitle',title);const pre=$('thinkText');if(pre.textContent!==text){const bottom=pre.scrollHeight-pre.scrollTop-pre.clientHeight<24;pre.textContent=text;if(live&&bottom)pre.scrollTop=pre.scrollHeight;}}
+async function reasoningFor(s,ply){const key=s.id+':'+ply;if(!(key in reasoningCache)){try{reasoningCache[key]=(await(await api('/api/reasoning?ply='+ply)).json()).reasoning||'';}catch(e){return '';}}return reasoningCache[key];}
+async function renderThinking(s){const box=$('thinkBox');
+if(replay){const rec=replay.record,show=prefs.reasoning&&hasLlm(rec.config);box.hidden=!show;if(!show)return;const m=replay.ply?rec.moves[replay.ply-1]:null;
+setThink(m?m.side+' · '+m.san+(m.model?' · '+m.model:''):'Reasoning',m?(m.reasoning||(m.player==='human'?'Human move.':NO_REASONING)):'Step through the game to see the reasoning behind each move.');return;}
+const show=prefs.reasoning&&!!s.id&&hasLlm(s.config);box.hidden=!show;if(!show)return;const side=s.active.toLowerCase();
+if(selectedPly===null&&s.thinking){setThink(s.thinking.side+' ('+s.thinking.model+') is thinking…',s.thinking.text,true);return;}
+if(selectedPly===null&&s.status==='running'&&s.player_types[side]==='llm'){setThink(s.active+' ('+s.config[side]+') is thinking…',s.config.stream_reasoning||isCli(s.config[side])?'Waiting for the first reasoning tokens…':'Live reasoning is off for this game; the reasoning appears here when the move arrives.',true);return;}
+let ply=selectedPly;if(ply===null)for(let i=s.moves.length-1;i>=0;i--)if(s.moves[i].player==='llm'){ply=i+1;break;}
+if(!ply||!s.moves[ply-1]){setThink('Reasoning','The models\' reasoning will appear here.');return;}
+const m=s.moves[ply-1],title=m.side+' · '+m.san+' · '+m.model;if(!m.has_reasoning){setThink(title,m.player==='human'?'Human move.':NO_REASONING);return;}
+const text=await reasoningFor(s,ply);if(current&&current.id===s.id)setThink(title,text||NO_REASONING);}
+function evalWanted(engine){return !!(engine&&engine.available)&&(humanGame()?prefs.evalHuman:prefs.evalAuto);}
+function setEval(ev,orientation,show){const bar=$('evalBar');bar.hidden=!show;if(!show)return;bar.classList.toggle('flipped',orientation==='black');const label=$('evalLabel');
+if(!ev){label.textContent='…';return;}const pct=Math.max(0,Math.min(100,ev.white_win)),whiteAhead=pct>=50;$('evalFill').style.height=pct+'%';label.textContent=ev.label;
+label.className=(whiteAhead!==(orientation==='black')?'low':'high')+(whiteAhead?' on-white':' on-black');bar.title='Stockfish: '+ev.label+' · White '+Math.round(pct)+'%';}
+function syncChips(){const ok=!!(current&&current.engine&&current.engine.available);$('chipEval').hidden=!ok;$('chipEval').setAttribute('aria-pressed',String(ok&&(humanGame()?prefs.evalHuman:prefs.evalAuto)));$('chipEval').title=humanGame()?'Engine help in a game with a human: off by default':'Stockfish evaluation bar';$('chipReasoning').setAttribute('aria-pressed',String(prefs.reasoning));}
+function refreshViews(){syncChips();if(replay)showReplay();else if(current)render(current);}
+function roundName(n){return n===1?'Final':n===2?'Semifinals':n===4?'Quarterfinals':'Round of '+n*2;}
+function renderEntrants(){const box=$('entrants');box.replaceChildren();entrants.forEach((e,i)=>{const row=document.createElement('div');row.className='entrant';const seed=document.createElement('span');seed.className='hint';seed.textContent='#'+(i+1);
+const input=document.createElement('input');input.setAttribute('list','modelList');input.placeholder='provider/model or claude-cli/sonnet';input.maxLength=200;input.value=e.model;input.autocomplete='off';input.spellcheck=false;input.setAttribute('aria-label','Participant '+(i+1)+' model');input.oninput=()=>{e.model=input.value;};
+const sel=$('white_reasoning').cloneNode(true);sel.removeAttribute('id');for(const o of sel.options)o.disabled=false;sel.value=e.effort;sel.setAttribute('aria-label','Participant '+(i+1)+' reasoning effort');sel.onchange=()=>{e.effort=sel.value;};
+const remove=document.createElement('button');remove.type='button';remove.textContent='×';remove.disabled=entrants.length<=2;remove.setAttribute('aria-label','Remove participant '+(i+1));remove.onclick=()=>{entrants.splice(i,1);renderEntrants();};row.append(seed,input,sel,remove);box.append(row);});$('tnAdd').disabled=entrants.length>=16;}
+async function loadTournament(){try{tourney=(await(await api('/api/tournament')).json()).tournament;}catch(e){}renderTournament();}
+async function tnAction(path,body){say('tnNotice','');try{await api('/api/tournament/'+path,body||{});tnEditing=false;await loadTournament();await refresh();}catch(e){say('tnNotice',e.message);}}
+function renderTournament(){const t=tourney,live=!!t&&!tnEditing;$('tnSetup').hidden=live;$('tnLive').hidden=!live;if(!live)return;
+const active=['running','paused'].includes(t.status);say('tnTitle',t.name);say('tnStatus',{running:'Running',paused:'Paused',finished:'Finished',abandoned:'Abandoned'}[t.status]+(t.message?' · '+t.message:''));
+$('tnPause').hidden=t.status!=='running';$('tnContinue').hidden=t.status!=='paused';$('tnAbandon').hidden=!active;$('tnNew').hidden=active;
+const seeds={};for(const e of t.participants)seeds[e.seed]=e;$('tnChampion').hidden=!t.champion;if(t.champion)say('tnChampion','🏆 Champion: '+seeds[t.champion].key);
+const bracket=$('bracket');bracket.replaceChildren();t.rounds.forEach((round,r)=>{const col=document.createElement('div');col.className='round';const h=document.createElement('h3');h.textContent=roundName(round.length);col.append(h);
+for(const m of round){const card=document.createElement('div');card.className='mcard'+(t.status==='running'&&m.games.some(g=>g.result===null)?' current':'');
+['a','b'].forEach((slot,k)=>{const seed=m[slot],row=document.createElement('div');row.className='ent'+(m.winner?(m.winner===seed?' win':' lose'):'');const name=document.createElement('span');name.textContent=seed?'#'+seed+' '+seeds[seed].key:(r===0?'bye':'—');const score=document.createElement('span');score.textContent=m.score?m.score[k]:'';row.append(name,score);card.append(row);});
+if(m.games.length){const list=document.createElement('div');list.className='games';m.games.forEach((g,i)=>{const b=document.createElement('button');b.type='button';b.className='link';b.textContent=(g.armageddon?'Armageddon':'G'+(i+1))+' '+(g.result===null?'…':g.result);b.title=g.label+(g.note?' · '+g.note:'');b.disabled=!g.game_id;b.onclick=()=>{setView('library');openReplay(g.game_id,false,'tournament');};list.append(b);});card.append(list);}
+col.append(card);}bracket.append(col);});}
 const START_FEN='rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';let replay=null;
 const outcome=g=>g.result==='*'?cap(g.status):g.result;const sideName=(rec,side)=>rec.config[side]||cap(side);
 function cell(tr,text){const td=document.createElement('td');td.textContent=text;tr.append(td);return td;}
@@ -1461,8 +2369,12 @@ for(const p of players){const tr=document.createElement('tr');for(const v of [p.
 const rows=$('gameRows');rows.replaceChildren();if(!games.length)emptyRow(rows,'No saved games yet.',5);
 for(const g of games){const tr=document.createElement('tr');tr.className='click';tr.tabIndex=0;tr.title='Open replay';for(const v of [g.date+(g.demo?' · demo':''),g.sides.White.name,g.sides.Black.name,outcome(g),g.moves])cell(tr,v);
 tr.onclick=()=>openReplay(g.id);tr.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();openReplay(g.id);}};rows.append(tr);}}
-async function openReplay(id){say('libNotice','');try{const rec=await(await api('/api/games/'+encodeURIComponent(id))).json();const positions=[{fen:rec.config.start_fen||START_FEN,last:''}].concat(rec.moves.map(m=>({fen:m.fen,last:m.uci})));
-replay={record:rec,ply:positions.length-1,positions,svgs:{},orientation:rec.config.white_player!=='human'&&rec.config.black_player==='human'?'black':'white'};clearSelection();showReplay();}catch(e){say('libNotice',e.message);}}
+let autoTimer=null;
+function stopAuto(){if(autoTimer){clearInterval(autoTimer);autoTimer=null;}$('rpAuto').setAttribute('aria-pressed','false');$('rpAuto').textContent='Autoplay';}
+function startAuto(){if(!replay)return;if(replay.ply>=replay.positions.length-1)step(0);$('rpAuto').setAttribute('aria-pressed','true');$('rpAuto').textContent='Pause';
+autoTimer=setInterval(()=>{if(!replay||replay.ply>=replay.positions.length-1){stopAuto();return;}step(replay.ply+1);},Number($('rpSpeed').value));}
+async function openReplay(id,fromStart,back){stopAuto();say('libNotice','');try{const rec=await(await api('/api/games/'+encodeURIComponent(id))).json();const positions=[{fen:rec.config.start_fen||START_FEN,last:''}].concat(rec.moves.map(m=>({fen:m.fen,last:m.uci})));
+replay={record:rec,ply:fromStart?0:positions.length-1,positions,svgs:{},evals:{},back:back||null,orientation:rec.config.white_player!=='human'&&rec.config.black_player==='human'?'black':'white'};clearSelection();showReplay();}catch(e){say('libNotice',e.message);}}
 async function showReplay(){const r=replay;if(!r)return;const rec=r.record,key=r.ply,pos=r.positions[key],last=r.positions.length-1;
 $('replayBox').hidden=$('replayBar').hidden=false;$('playBar').hidden=$('controls').hidden=true;$('liveBanner').hidden=!(current&&current.status==='running');
 say('replayTitle','Replay: '+sideName(rec,'white')+' vs '+sideName(rec,'black'));say('replayMeta',rec.id.slice(0,4)+'-'+rec.id.slice(4,6)+'-'+rec.id.slice(6,8)+' · '+outcome(rec)+' · '+rec.reason);
@@ -1472,9 +2384,12 @@ fillMoves($('replayMoves'),rec.moves,rec.config.start_fen,'No moves in this game
 for(const [pos2,side] of [['top',r.orientation==='black'?'white':'black'],['bottom',r.orientation]]){const el=$(pos2+'Card'),t=(rec.usage_totals||{})[cap(side)];el.classList.remove('active','thinking');el.querySelector('.pc-clock').textContent='';el.querySelector('.pc-name').textContent=sideName(rec,side);
 el.querySelector('.pc-sub').textContent=cap(side)+' · '+(rec.config[side+'_player']==='human'?'Human':'LLM')+(t&&t.requests?' · '+t.cost.toFixed(4)+' credits':'');}
 if(!r.svgs[key]){try{r.svgs[key]=(await(await api('/api/board?fen='+encodeURIComponent(pos.fen)+'&last='+encodeURIComponent(pos.last)+'&orientation='+r.orientation)).json()).svg;}catch(e){say('libNotice',e.message);return;}}
-if(replay===r&&r.ply===key){$('board').innerHTML=r.svgs[key];lastBoard='';}}
+if(replay===r&&r.ply===key){$('board').innerHTML=r.svgs[key];lastBoard='';}renderThinking(current);
+const engine=current&&current.engine;if(!evalWanted(engine)){setEval(null,r.orientation,false);return;}
+if(!(key in r.evals)){try{r.evals[key]=(await(await api('/api/eval?fen='+encodeURIComponent(pos.fen))).json()).eval;}catch(e){r.evals[key]=null;}}
+if(replay===r&&r.ply===key)setEval(r.evals[key],r.orientation,true);}
 function step(to){if(!replay)return;replay.ply=Math.max(0,Math.min(replay.positions.length-1,to));showReplay();}
-function closeReplay(){replay=null;lastBoard='';$('replayBox').hidden=$('replayBar').hidden=$('liveBanner').hidden=true;if(current)render(current);}
+function closeReplay(){const back=replay&&replay.back;stopAuto();replay=null;lastBoard='';$('replayBox').hidden=$('replayBar').hidden=$('liveBanner').hidden=true;if(back)setView(back);else if(current)render(current);}
 async function resumeGame(id,noticeId){say(noticeId,'');try{await api('/api/resume',id?{id}:{});if(replay)closeReplay();view='game';await refresh();}catch(e){say(noticeId,e.message);}}
 function setView(v){view=v;if(v==='library')loadLibrary();if(current)render(current);}
 function renderRequests(s){const signature=JSON.stringify(s.attempts);if(signature===lastAttempts)return;lastAttempts=signature;say('reqCount',String(s.attempts.length));const rows=$('reqRows');rows.replaceChildren();
@@ -1483,7 +2398,10 @@ const t=s.usage_totals||{},spent=['White','Black'].filter(k=>t[k]&&t[k].requests
 function render(s){current=s;receivedAt=performance.now();$('mode').textContent=(s.demo?'DEMO · random mover':'OpenRouter')+' · v'+s.app_version;if(!initialized){initForm(s);initialized=true;}
 const running=s.status==='running',humans=Object.values(s.player_types).filter(p=>p==='human').length;if(view===null)view=s.id?'game':'setup';if(running&&view==='setup')view='game';
 $('setupPanel').hidden=view!=='setup';$('gamePanel').hidden=view!=='game';$('libraryPanel').hidden=view!=='library';document.body.classList.toggle('setup',view==='setup');keyUI();
-for(const b of document.querySelectorAll('.tabs [data-view]'))b.setAttribute('aria-selected',String(b.dataset.view===view));$('tabGame').disabled=!s.id;$('tabSetup').disabled=running;
+for(const b of document.querySelectorAll('.tabs [data-view]'))b.setAttribute('aria-selected',String(b.dataset.view===view));$('tabGame').disabled=!s.id;$('tabSetup').disabled=running||!!(s.tournament&&s.tournament.status==='running');
+$('tournamentPanel').hidden=view!=='tournament';syncChips();if(s.id!==lastGameId){lastGameId=s.id;selectedPly=null;}
+const tk=JSON.stringify(s.tournament);if(tk!==lastTourney){lastTourney=tk;loadTournament();}
+$('eventLine').hidden=!s.config.event;if(s.config.event)say('eventLine','🏆 '+s.config.event);
 if(replay){$('liveBanner').hidden=!running;$('rpResume').hidden=!(['interrupted','stopped'].includes(replay.record.status)&&s.can_start);}else{
 say('status',running?(s.human_to_move&&humans===1?'Your move':s.active+' to move'):(s.result!=='*'?'Game over · '+s.result:(s.id?cap(s.status):'Ready')));say('reason',s.id?s.reason:'Choose players, then start a game.');
 const key=s.id+':'+s.moves.length+':'+s.status+':'+s.human_to_move;if(key!==turnKey){turnKey=key;selected=null;promo=null;$('promotion').hidden=true;$('offerDraw').checked=false;}
@@ -1493,7 +2411,7 @@ $('playBar').hidden=!s.human_to_move;$('playHint').textContent=(humans===2?s.act
 $('offerBanner').hidden=!s.can_answer_draw;if(s.can_answer_draw){const who=s.draw_offer.toLowerCase();$('offerText').textContent=s.draw_offer+(s.player_types[who]==='llm'?' ('+s.config[who]+')':'')+' offers a draw. Making a move declines it.';}
 $('offerRow').hidden=!s.can_offer_draw||s.can_answer_draw;$('controls').hidden=!((running||s.can_takeback)&&humans>0);}$('takeback').hidden=!s.takebacks_allowed;$('takeback').disabled=!s.can_takeback;$('resign').hidden=!s.resign_side;if(s.resign_side)$('resign').textContent='Resign as '+s.resign_side;
 $('stop').hidden=!running;$('resultBox').hidden=running||!s.id;if(!running&&s.id){say('resultTitle',s.result==='*'?cap(s.status):(s.result==='1/2-1/2'?'Draw':(s.result==='1-0'?'White wins':'Black wins'))+' · '+s.result);say('resultReason',s.reason);$('rematch').disabled=$('rematchSwap').disabled=!s.can_start;}$('resumeBtn').hidden=!s.can_resume;$('resumeBtn').disabled=!s.can_start;
-renderMoves(s);renderRequests(s);$('pgn').disabled=$('json').disabled=!s.id;if(s.storage_error)say('gameNotice',s.storage_error);}
+renderMoves(s);renderRequests(s);if(!replay){renderThinking(s);setEval(s.eval,s.orientation,!!s.id&&evalWanted(s.engine));}$('pgn').disabled=$('json').disabled=!s.id;$('reviewBtn').disabled=!s.id||!s.moves.length;if(s.storage_error)say('gameNotice',s.storage_error);}
 async function poll(){try{render(await(await api('/api/state')).json());}catch(e){say('status','Connection lost');say('reason',e.message+'. Is the server still running?');current=null;}setTimeout(poll,350);}
 setInterval(()=>{if(!current)return;const dt=(performance.now()-receivedAt)/1000;for(const pos of ['top','bottom']){const el=$(pos+'Card'),clock=el.querySelector('.pc-clock');if(!el.classList.contains('active')){clock.textContent='';clock.className='pc-clock';continue;}
 if(current.remaining!==null){const left=Math.max(0,current.remaining-dt);clock.textContent=fmt(left);clock.className='pc-clock'+(left<10?' low':'');}else{clock.textContent=fmt((current.turn_elapsed||0)+dt);clock.className='pc-clock up';}}},100);
@@ -1505,21 +2423,30 @@ $('promoCancel').onclick=clearSelection;$('moveForm').onsubmit=e=>{e.preventDefa
 $('takeback').onclick=()=>act('/api/takeback',{});$('acceptDraw').onclick=()=>act('/api/draw',{action:'accept'});$('declineDraw').onclick=()=>act('/api/draw',{action:'decline'});
 $('resign').onclick=()=>{if(current&&current.resign_side&&confirm('Resign as '+current.resign_side+'?'))act('/api/resign',{});};
 $('stop').onclick=async()=>{try{await api('/api/stop',{});await refresh();}catch(e){say('gameNotice',e.message);}};
-document.querySelectorAll('input[type=radio]').forEach(r=>r.onchange=syncSetup);for(const side of SIDES)$(side).oninput=()=>modelHint(side);$('start_fen').oninput=()=>{$('fenNote').hidden=!$('start_fen').value.trim();};
+document.querySelectorAll('input[type=radio]').forEach(r=>r.onchange=syncSetup);for(const side of SIDES)$(side).oninput=()=>{modelHint(side);keyUI();};$('start_fen').oninput=()=>{$('fenNote').hidden=!$('start_fen').value.trim();};
 document.querySelectorAll('[data-preset]').forEach(b=>b.onclick=()=>{const p=PRESETS[b.dataset.preset];setPlayer('white',p[0]);setPlayer('black',p[1]);syncSetup();});
 $('swapBtn').onclick=()=>{const w=[player('white'),$('white').value,$('white_reasoning').value];setPlayer('white',player('black'));$('white').value=$('black').value;$('white_reasoning').value=$('black_reasoning').value;setPlayer('black',w[0]);$('black').value=w[1];$('black_reasoning').value=w[2];syncSetup();};
 $('setup').onsubmit=e=>{e.preventDefault();startGame(setupBody(),'setupNotice');};$('anywayBtn').onclick=()=>{if(pendingBody)startGame(pendingBody,'setupNotice');};
 $('rematch').onclick=()=>startGame(rematchBody(false),'gameNotice');$('rematchSwap').onclick=()=>startGame(rematchBody(true),'gameNotice');
 $('newSetup').onclick=()=>{if(current)initForm(current);setView('setup');};
 document.querySelectorAll('.tabs [data-view]').forEach(b=>b.onclick=()=>setView(b.dataset.view));$('libRefresh').onclick=loadLibrary;
-$('rpFirst').onclick=()=>step(0);$('rpPrev').onclick=()=>step(replay.ply-1);$('rpNext').onclick=()=>step(replay.ply+1);$('rpLast').onclick=()=>step(replay.positions.length-1);
+$('rpFirst').onclick=()=>{stopAuto();step(0);};$('rpPrev').onclick=()=>{stopAuto();step(replay.ply-1);};$('rpNext').onclick=()=>{stopAuto();step(replay.ply+1);};$('rpLast').onclick=()=>{stopAuto();step(replay.positions.length-1);};
+$('rpAuto').onclick=()=>autoTimer?stopAuto():startAuto();$('rpSpeed').onchange=()=>{if(autoTimer){stopAuto();startAuto();}};
+$('reviewBtn').onclick=()=>{if(current&&current.id){setView('library');openReplay(current.id,true,'game');}};
 $('rpClose').onclick=$('rpClose2').onclick=closeReplay;$('toLive').onclick=()=>{closeReplay();setView('game');};
 $('rpResume').onclick=()=>resumeGame(replay.record.id,'libNotice');$('resumeBtn').onclick=()=>resumeGame(null,'gameNotice');
-document.addEventListener('keydown',e=>{if(!replay||e.target.closest('input,select,textarea'))return;const moves={ArrowLeft:replay.ply-1,ArrowRight:replay.ply+1,Home:0,End:replay.positions.length-1};if(e.key in moves){e.preventDefault();step(moves[e.key]);}});
+document.addEventListener('keydown',e=>{if(!replay||e.target.closest('input,select,textarea'))return;if(e.key===' '&&!e.target.closest('button')){e.preventDefault();autoTimer?stopAuto():startAuto();return;}if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key))stopAuto();const moves={ArrowLeft:replay.ply-1,ArrowRight:replay.ply+1,Home:0,End:replay.positions.length-1};if(e.key in moves){e.preventDefault();step(moves[e.key]);}});
+$('chipReasoning').onclick=()=>{prefs.reasoning=!prefs.reasoning;savePrefs();refreshViews();};
+$('chipEval').onclick=()=>{if(humanGame())prefs.evalHuman=!prefs.evalHuman;else prefs.evalAuto=!prefs.evalAuto;savePrefs();refreshViews();};
+$('tnAdd').onclick=()=>{entrants.push({model:'',effort:'default'});renderEntrants();};
+$('tnShuffle').onclick=()=>{for(let i=entrants.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[entrants[i],entrants[j]]=[entrants[j],entrants[i]];}renderEntrants();};
+$('tnStart').onclick=()=>tnAction('start',{participants:entrants.map(e=>({model:e.model.trim(),effort:e.effort})),games_per_match:Number($('tnGames').value),max_moves:$('tnCap').value,name:$('tnName').value.trim(),turn_seconds:$('turn_seconds').value,max_tokens:$('max_tokens').value,prompt_style:$('prompt_style').value,stream_reasoning:$('stream_reasoning').checked});
+$('tnPause').onclick=()=>tnAction('pause');$('tnContinue').onclick=()=>tnAction('continue');$('tnAbandon').onclick=()=>{if(confirm('Abandon the tournament? Its current game stops.'))tnAction('abandon');};
+$('tnNew').onclick=()=>{tnEditing=true;renderTournament();};
 $('changeKey').onclick=()=>{keyEditing=true;keyUI();$('api_key').focus();};
 $('keyForm').onsubmit=async e=>{e.preventDefault();say('keyNotice','');try{await api('/api/key',{key:$('api_key').value});$('api_key').value='';keyEditing=false;await refresh();}catch(err){say('keyNotice',err.message);}};
 for(const ext of ['pgn','json'])$(ext).onclick=async()=>{try{const r=await api('/api/export/'+ext);const url=URL.createObjectURL(await r.blob());const a=document.createElement('a');a.href=url;a.download=(current.id||'chess')+'.'+ext;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){say('gameNotice',e.message);}};
-loadCatalog();poll();</script></html>'''
+renderEntrants();loadCatalog();poll();</script></html>'''
 
 
 def make_handler(arena, token):
@@ -1568,6 +2495,23 @@ def make_handler(arena, token):
                     return self.send(200, arena.library.load(path[len('/api/games/'):]))
                 if path == '/api/leaderboard':
                     return self.send(200, {'players': leaderboard(arena.library.summaries())})
+                if path == '/api/tournament':
+                    return self.send(200, {'tournament': arena.tournament.view()})
+                if path == '/api/reasoning':
+                    try:
+                        ply = int(parse_qs(urlparse(self.path).query).get('ply', [''])[0])
+                    except ValueError:
+                        raise ValueError('No move with that number.') from None
+                    return self.send(200, arena.move_reasoning(ply))
+                if path == '/api/eval':
+                    fen = parse_qs(urlparse(self.path).query).get('fen', [''])[0]
+                    if len(fen) > 100:
+                        raise ValueError('Invalid position.')
+                    chess.Board(fen)
+                    evaluator = arena.evaluator
+                    return self.send(200, {'eval': evaluator.evaluate(fen) if evaluator else None,
+                                           'engine': evaluator.info() if evaluator else
+                                           {'available': False, 'name': None, 'error': 'Stockfish not found'}})
                 if path == '/api/board':
                     query = parse_qs(urlparse(self.path).query)
                     fen = query.get('fen', [''])[0]
@@ -1590,7 +2534,8 @@ def make_handler(arena, token):
                                                        'prompt_per_m': 0, 'completion_per_m': 0, 'context': None,
                                                        'reasoning': False, 'efforts': None}], 'error': None})
                 models, error = arena.catalog.get()
-                return self.send(200, {'models': models or [], 'error': error})
+                local = arena.provider.models() if isinstance(arena.provider, CliRouter) else []
+                return self.send(200, {'models': local + (models or []), 'error': error})
             with arena.lock:
                 if path == '/api/export/pgn':
                     return self.send(200, arena.pgn(), 'application/x-chess-pgn; charset=utf-8')
@@ -1623,6 +2568,14 @@ def make_handler(arena, token):
                     arena.answer_draw(body.get('action'))
                 elif self.path == '/api/resign':
                     arena.resign()
+                elif self.path == '/api/tournament/start':
+                    arena.tournament.start(body)
+                elif self.path == '/api/tournament/pause':
+                    arena.tournament.pause()
+                elif self.path == '/api/tournament/continue':
+                    arena.tournament.resume()
+                elif self.path == '/api/tournament/abandon':
+                    arena.tournament.abandon()
                 elif self.path == '/api/resume':
                     arena.resume(body.get('id'))
                 else:
@@ -1642,11 +2595,21 @@ def main():
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--data-dir', type=Path, default=Path.cwd() / 'chess_games')
     parser.add_argument('--no-browser', action='store_true')
+    parser.add_argument('--stockfish', metavar='PATH', help='Stockfish binary for the evaluation bar (default: auto-detect)')
+    parser.add_argument('--no-engine', action='store_true', help='Do not start Stockfish')
+    parser.add_argument('--claude-cli', metavar='PATH', help='Claude Code CLI for claude-cli/* models (default: auto-detect)')
+    parser.add_argument('--codex-cli', metavar='PATH', help='Codex CLI for codex-cli/* models (default: auto-detect)')
     args = parser.parse_args()
-    arena = Arena(args.data_dir, demo_provider if args.demo else openrouter, args.demo)
+    engine_path = None if args.no_engine else find_stockfish(args.stockfish)
+    evaluator = EvalService(engine_path) if engine_path else None
+    clis = {'claude': find_cli('claude', args.claude_cli), 'codex': find_cli('codex', args.codex_cli)}
+    arena = Arena(args.data_dir, demo_provider if args.demo else CliRouter(clis), args.demo, evaluator=evaluator)
     server = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(arena, secrets.token_urlsafe(32)))
     url = f'http://127.0.0.1:{server.server_port}'
     print(f'LLM Chess v{APP_VERSION}: {url}\nSource: {Path(__file__).resolve()}\nMode: {"DEMO (random legal moves)" if args.demo else "OpenRouter"}\nLogs: {args.data_dir.resolve()}\nPress Ctrl+C to stop.')
+    print('Subscription CLIs: ' + (', '.join(f'{kind} ({path})' for kind, path in clis.items() if path) or 'none found'))
+    print('Engine: ' + (engine_path if engine_path else 'off (--no-engine)' if args.no_engine else
+                        'Stockfish not found; install it or pass --stockfish PATH for the evaluation bar'))
     if not args.demo and not os.environ.get('OPENROUTER_API_KEY'):
         print('Enter your OpenRouter API key and both model IDs in the local browser UI.')
     if not args.no_browser:
@@ -1657,6 +2620,8 @@ def main():
         pass
     finally:
         arena.stop()
+        if evaluator:
+            evaluator.close()
         server.server_close()
 
 
