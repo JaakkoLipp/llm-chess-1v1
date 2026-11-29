@@ -45,7 +45,7 @@ import re
 import secrets
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 import webbrowser
 
 try:
@@ -67,6 +67,10 @@ class UnknownModel(ValueError):
     """A model ID that the OpenRouter catalog does not list."""
 
 
+class GameNotFound(ValueError):
+    """No saved game has this ID."""
+
+
 class Cancelled(Exception):
     pass
 
@@ -78,6 +82,11 @@ class TurnAbandoned(Exception):
 APP_VERSION = '1.4.0'
 REASONING_EFFORTS = ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 PROMPT_STYLES = ('classic', 'rich')
+GAME_ID_RE = re.compile(r'\d{8}T\d{6}Z-[0-9a-f]{6}')
+ATTEMPT_KINDS = ('ok', 'invalid', 'api', 'timeout', 'discarded')
+WHITE_SCORE = {'1-0': 1.0, '0-1': 0.0, '1/2-1/2': 0.5}
+BOARD_COLORS = {'square light': '#e9e5d9', 'square dark': '#769085',
+                'square light lastmove': '#d9cf7f', 'square dark lastmove': '#b7b463'}
 # Final (non-retryable) OpenRouter statuses and what the user should do about them.
 OPENROUTER_FINAL = {
     401: 'OpenRouter rejected the API key (401). Enter a valid key.',
@@ -452,6 +461,166 @@ class ModelCatalog:
                            + ' If the ID is right, choose Start anyway.')
 
 
+def render_board(board, lastmove=None, orientation='white'):
+    return chess.svg.board(board, lastmove=lastmove, size=560, colors=BOARD_COLORS,
+                           orientation=chess.BLACK if orientation == 'black' else chess.WHITE,
+                           check=board.king(board.turn) if board.is_check() else None)
+
+
+def read_record(path):
+    """A saved game record, structurally validated; GameNotFound or ValueError otherwise."""
+    try:
+        if path.stat().st_size > 5_000_000:
+            raise ValueError('Saved game is too large.')
+        record = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        raise GameNotFound('Game not found.') from None
+    except (OSError, ValueError, UnicodeDecodeError):
+        raise ValueError('Saved game is unreadable.') from None
+    if (not isinstance(record, dict) or record.get('id') != path.stem or not isinstance(record.get('config'), dict)
+            or not isinstance(record.get('moves'), list) or not all(isinstance(m, dict) for m in record['moves'])):
+        raise ValueError('Saved game is not a valid record.')
+    if not isinstance(record.get('attempts'), list):
+        record['attempts'] = []
+    return record
+
+
+def attempt_kind(attempt):
+    """ok / invalid / api / timeout / discarded, inferring older (pre-1.5) entries from their error text."""
+    if attempt.get('kind') in ATTEMPT_KINDS:
+        return attempt['kind']
+    error = attempt.get('error')
+    if not error:
+        return 'ok'
+    text = str(error)
+    if text.startswith(('Discarded', 'Cancelled')):
+        return 'discarded'
+    if 'deadline' in text:
+        return 'timeout'
+    if any(word in text for word in ('OpenRouter', 'Transport', 'Token limit', 'no move text',
+                                     'mid-generation', 'Provider response')):
+        return 'api'
+    return 'invalid'
+
+
+def number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0 else 0
+
+
+def summarize(record):
+    """Compact per-game, per-side facts used by the library list and the leaderboard."""
+    config, game_id = record['config'], record['id']
+    sides = {}
+    for side in ('White', 'Black'):
+        key = side.lower()
+        player = 'human' if config.get(key + '_player') == 'human' else 'llm'
+        name = str(config.get(key) or side)[:200]
+        effort = config.get(key + '_reasoning', 'default')
+        stats = {'player': player, 'name': name, 'moves': 0, 'move_seconds': 0.0, 'cost': 0.0, 'tokens': 0,
+                 'key': HUMAN_LABEL if player == 'human' else name + (f' ({effort})' if effort not in (None, 'default') else '')}
+        stats.update(dict.fromkeys(ATTEMPT_KINDS, 0))
+        for attempt in record['attempts']:
+            if isinstance(attempt, dict) and attempt.get('side') == side:
+                stats[attempt_kind(attempt)] += 1
+                usage = (attempt.get('response') or {}).get('usage') if isinstance(attempt.get('response'), dict) else None
+                if isinstance(usage, dict):
+                    stats['cost'] += number(usage.get('cost'))
+                    stats['tokens'] += number(usage.get('prompt_tokens')) + number(usage.get('completion_tokens'))
+        for move in record['moves']:
+            if move.get('side') == side:
+                stats['moves'] += 1
+                stats['move_seconds'] += number(move.get('seconds'))
+        stats['cost'] = round(stats['cost'], 8)
+        sides[side] = stats
+    return {'id': game_id, 'date': f'{game_id[0:4]}-{game_id[4:6]}-{game_id[6:8]} {game_id[9:11]}:{game_id[11:13]}',
+            'demo': bool(record.get('demo')), 'status': str(record.get('status', '')), 'result': str(record.get('result', '*')),
+            'reason': str(record.get('reason', ''))[:300], 'end_kind': record.get('end_kind'),
+            'moves': len(record['moves']), 'start_fen': config.get('start_fen'), 'sides': sides}
+
+
+class GameLibrary:
+    """Saved games in the data directory, with summaries cached by file mtime and size."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.lock = threading.Lock()
+        self.cache = {}
+
+    def path_for(self, game_id):
+        if not isinstance(game_id, str) or not GAME_ID_RE.fullmatch(game_id):
+            raise ValueError('Invalid game ID.')
+        return self.directory / f'{game_id}.json'
+
+    def load(self, game_id):
+        return read_record(self.path_for(game_id))
+
+    def summaries(self, limit=None):
+        try:
+            paths = sorted((p for p in self.directory.glob('*.json') if GAME_ID_RE.fullmatch(p.stem)), reverse=True)
+        except OSError:
+            return []
+        found = []
+        for path in paths:
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            stamp = (stat.st_mtime_ns, stat.st_size)
+            with self.lock:
+                cached = self.cache.get(path)
+            if cached and cached[0] == stamp:
+                summary = cached[1]
+            else:
+                try:
+                    summary = summarize(read_record(path))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    summary = None
+                with self.lock:
+                    self.cache[path] = (stamp, summary)
+            if summary:
+                found.append(summary)
+                if limit and len(found) >= limit:
+                    break
+        return found
+
+
+def leaderboard(summaries):
+    """Chronological Elo (start 1500, K=32) plus reliability metrics, from non-demo games."""
+    players = {}
+    for game in sorted(summaries, key=lambda g: g['id']):
+        white, black = game['sides']['White'], game['sides']['Black']
+        if game['demo'] or (white['player'] == 'human' and black['player'] == 'human'):
+            continue
+        for side in (white, black):
+            entry = players.setdefault(side['key'], {'key': side['key'], 'type': side['player'], 'games': 0, 'rated': 0,
+                                                     'wins': 0, 'draws': 0, 'losses': 0, 'elo': 1500.0, 'ok': 0,
+                                                     'invalid': 0, 'moves': 0, 'move_seconds': 0.0, 'cost': 0.0})
+            entry['games'] += 1
+            for field in ('ok', 'invalid', 'moves', 'move_seconds', 'cost'):
+                entry[field] += side[field]
+        score = WHITE_SCORE.get(game['result'])
+        if game['status'] != 'finished' or score is None or white['key'] == black['key']:
+            continue
+        w, b = players[white['key']], players[black['key']]
+        delta = 32 * (score - 1 / (1 + 10 ** ((b['elo'] - w['elo']) / 400)))
+        w['elo'] += delta
+        b['elo'] -= delta
+        for entry, points in ((w, score), (b, 1 - score)):
+            entry['rated'] += 1
+            entry['wins' if points == 1 else 'losses' if points == 0 else 'draws'] += 1
+    table = []
+    for e in players.values():
+        replies = e['ok'] + e['invalid']
+        table.append({'key': e['key'], 'type': e['type'], 'games': e['games'], 'rated': e['rated'],
+                      'wins': e['wins'], 'draws': e['draws'], 'losses': e['losses'],
+                      'score': round(100 * (e['wins'] + e['draws'] / 2) / e['rated'], 1) if e['rated'] else None,
+                      'elo': round(e['elo']) if e['rated'] else None,
+                      'invalid_rate': round(100 * e['invalid'] / replies, 1) if replies else None,
+                      'avg_cost': round(e['cost'] / e['games'], 4) if e['type'] == 'llm' and e['games'] else None,
+                      'avg_move_seconds': round(e['move_seconds'] / e['moves'], 1) if e['moves'] else None})
+    return sorted(table, key=lambda p: (p['elo'] is None, -(p['elo'] or 0), -p['rated'], p['key']))
+
+
 def json_objects(content):
     """JSON objects in a reply: the whole text, or objects embedded in prose/fences."""
     if not isinstance(content, str):
@@ -508,6 +677,7 @@ class Arena:
         self.provider = provider
         self.demo = demo
         self.catalog = catalog or ModelCatalog()
+        self.library = GameLibrary(self.directory)
         self.lock = threading.RLock()
         # Wakes the worker while it waits for a human move, resignation or stop.
         self.turn_changed = threading.Condition(self.lock)
@@ -521,6 +691,7 @@ class Arena:
         self.status = 'idle'
         self.reason = 'Fresh board. Choose a model or Human for each side to begin.'
         self.result = '*'
+        self.end_kind = None  # board / resign / agreement / time / invalid / cap / error / stopped
         self.deadline = None
         self.turn_limit = None
         self.turn_started = None
@@ -547,69 +718,110 @@ class Arena:
         with self.lock:
             if self.worker and self.worker.is_alive():
                 raise ValueError('Wait for the current game to stop before starting another.')
-            config = {}
+            config, board = self._parse_config(values)
+            game_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(3)
+            self._begin(config, board, game_id)
+
+    def resume(self, game_id=None):
+        """Continue a stopped or interrupted game (the current one, or a saved one by ID)."""
+        with self.lock:
+            if self.worker and self.worker.is_alive():
+                raise ValueError('Stop the current game before resuming another.')
+            if game_id in (None, '') or game_id == self.game_id:
+                if not self.game_id:
+                    raise ValueError('There is no game to resume.')
+                record = copy.deepcopy(self.record())
+            else:
+                record = self.library.load(game_id)
+            if record.get('status') not in ('interrupted', 'stopped'):
+                raise ValueError('Only stopped or interrupted games can be resumed.')
+            if bool(record.get('demo')) != self.demo:
+                raise ValueError('This game was played in ' + ('demo mode' if record.get('demo') else 'OpenRouter mode')
+                                 + '. Restart the app in that mode to resume it.')
+            config, board = self._parse_config(dict(record['config'], skip_model_check=True))
+            try:
+                for entry in record['moves']:
+                    move = chess.Move.from_uci(entry['uci'])
+                    if move not in board.legal_moves:
+                        raise ValueError(move)
+                    board.push(move)
+            except (KeyError, TypeError, ValueError):
+                raise ValueError('Saved game is corrupt: its moves do not replay legally.') from None
+            takebacks = record.get('takebacks') if isinstance(record.get('takebacks'), list) else []
+            self._begin(config, board, record['id'], record['moves'], record['attempts'], takebacks, 'Resumed')
+
+    def _parse_config(self, values):
+        """Validated (config, start board) from start-game values; raises ValueError."""
+        config = {}
+        for side in SIDES:
+            player = values.get(side + '_player', 'llm')
+            if player not in PLAYER_TYPES:
+                raise ValueError(f'Invalid {side} player type.')
+            config[side + '_player'] = player
+            if player == 'human':
+                config[side] = HUMAN_LABEL
+                continue
+            model = str(values.get(side, '')).strip()
+            if not model or len(model) > 200 or any(ord(c) < 32 for c in model):
+                raise ValueError(f'Enter a valid {side} model ID.')
+            config[side] = model
+            effort = values.get(side + '_reasoning', 'default')
+            if effort not in REASONING_EFFORTS:
+                raise ValueError(f'Invalid reasoning effort for {side}.')
+            config[side + '_reasoning'] = effort
+        for key, default, low, high in [('turn_seconds', 120, 1, 600),
+                                      ('human_seconds', 0, 0, 3600),
+                                      ('max_moves', 0, 0, 1000),
+                                      ('max_tokens', 8192, 64, 32768)]:
+            try:
+                value = float(values.get(key, default))
+            except (ValueError, TypeError):
+                raise ValueError(f'Invalid {key}.')
+            if not math.isfinite(value) or not low <= value <= high or not value.is_integer():
+                raise ValueError(f'{key} must be an integer from {low} to {high}.')
+            config[key] = int(value)
+        takebacks = values.get('takebacks', True)
+        if not isinstance(takebacks, bool):
+            raise ValueError('Invalid takebacks setting; use true or false.')
+        config['takebacks'] = takebacks
+        style = values.get('prompt_style', 'classic')
+        if style not in PROMPT_STYLES:
+            raise ValueError('Invalid prompt style; use classic or rich.')
+        config['prompt_style'] = style
+        board, config['start_fen'] = self._start_board(values.get('start_fen'))
+        if not self.demo and values.get('skip_model_check') is not True:
             for side in SIDES:
-                player = values.get(side + '_player', 'llm')
-                if player not in PLAYER_TYPES:
-                    raise ValueError(f'Invalid {side} player type.')
-                config[side + '_player'] = player
-                if player == 'human':
-                    config[side] = HUMAN_LABEL
-                    continue
-                model = str(values.get(side, '')).strip()
-                if not model or len(model) > 200 or any(ord(c) < 32 for c in model):
-                    raise ValueError(f'Enter a valid {side} model ID.')
-                config[side] = model
-                effort = values.get(side + '_reasoning', 'default')
-                if effort not in REASONING_EFFORTS:
-                    raise ValueError(f'Invalid reasoning effort for {side}.')
-                config[side + '_reasoning'] = effort
-            for key, default, low, high in [('turn_seconds', 120, 1, 600),
-                                          ('human_seconds', 0, 0, 3600),
-                                          ('max_moves', 0, 0, 1000),
-                                          ('max_tokens', 8192, 64, 32768)]:
-                try:
-                    value = float(values.get(key, default))
-                except (ValueError, TypeError):
-                    raise ValueError(f'Invalid {key}.')
-                if not math.isfinite(value) or not low <= value <= high or not value.is_integer():
-                    raise ValueError(f'{key} must be an integer from {low} to {high}.')
-                config[key] = int(value)
-            takebacks = values.get('takebacks', True)
-            if not isinstance(takebacks, bool):
-                raise ValueError('Invalid takebacks setting; use true or false.')
-            config['takebacks'] = takebacks
-            style = values.get('prompt_style', 'classic')
-            if style not in PROMPT_STYLES:
-                raise ValueError('Invalid prompt style; use classic or rich.')
-            config['prompt_style'] = style
-            board, config['start_fen'] = self._start_board(values.get('start_fen'))
-            if not self.demo and values.get('skip_model_check') is not True:
-                for side in SIDES:
-                    if config[side + '_player'] == 'llm':
-                        self.catalog.check(config[side], side)
-            needs_key = any(config[side + '_player'] == 'llm' for side in SIDES)
-            if (needs_key and not self.demo and self.provider is openrouter
-                    and not os.environ.get('OPENROUTER_API_KEY', '').strip()):
-                raise ValueError('Add your OpenRouter API key above before starting a match with an LLM.')
-            self.directory.mkdir(parents=True, exist_ok=True)
-            self.board = board
-            self.config = config
-            self.game_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(3)
-            self.moves, self.attempts, self.takebacks = [], [], []
-            self.status, self.reason, self.result = 'running', 'Game started', '*'
-            self.deadline, self.turn_limit, self.storage_error = None, None, None
-            self.turn_started = time.monotonic()
-            self.position_serial += 1
-            self.turn_cancel = threading.Event()
-            self.draw_offer = None
-            self.stop_event = threading.Event()
-            self._save()
-            if self.storage_error:
-                self.status, self.reason = 'interrupted', 'Cannot save game files.'
-                raise ValueError(self.reason + ' Check the data directory permissions.')
-            self.worker = threading.Thread(target=self._run_guarded, daemon=True)
-            self.worker.start()
+                if config[side + '_player'] == 'llm':
+                    self.catalog.check(config[side], side)
+        needs_key = any(config[side + '_player'] == 'llm' for side in SIDES)
+        if (needs_key and not self.demo and self.provider is openrouter
+                and not os.environ.get('OPENROUTER_API_KEY', '').strip()):
+            raise ValueError('Add your OpenRouter API key above before starting a match with an LLM.')
+        return config, board
+
+    def _begin(self, config, board, game_id, moves=(), attempts=(), takebacks=(), reason='Game started'):
+        """Install a validated game and start its worker (caller holds the lock)."""
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.board = board
+        self.config = config
+        self.game_id = game_id
+        self.moves, self.attempts, self.takebacks = list(moves), list(attempts), list(takebacks)
+        self.status, self.reason, self.result, self.end_kind = 'running', reason, '*', None
+        self.deadline, self.turn_limit, self.storage_error = None, None, None
+        self.turn_started = time.monotonic()
+        self.position_serial += 1
+        self.turn_cancel = threading.Event()
+        self.draw_offer = None
+        self.stop_event = threading.Event()
+        self._save()
+        if self.storage_error:
+            self.status, self.reason = 'interrupted', 'Cannot save game files.'
+            raise ValueError(self.reason + ' Check the data directory permissions.')
+        self._spawn_worker()
+
+    def _spawn_worker(self):
+        self.worker = threading.Thread(target=self._run_guarded, daemon=True)
+        self.worker.start()
 
     @staticmethod
     def _start_board(fen):
@@ -653,7 +865,7 @@ class Arena:
         with self.lock:
             self.stop_event.set()
             if self.status == 'running':
-                self._finish('stopped', '*', 'Stopped by user')
+                self._finish('stopped', '*', 'Stopped by user', 'stopped')
             self.turn_changed.notify_all()
 
     def _player(self, side):
@@ -681,7 +893,8 @@ class Arena:
 
     def _takeback_plan(self):
         """(plies, side) that Take back would undo, or (0, reason it is unavailable)."""
-        if self.status != 'running':
+        reopen = self.status == 'finished' and self.end_kind == 'board'
+        if self.status != 'running' and not reopen:
             return 0, 'No game is running.'
         humans = [side for side in ('White', 'Black') if self._player(side) == 'human']
         if not humans:
@@ -741,6 +954,10 @@ class Arena:
             count, side = self._takeback_plan()
             if not count:
                 raise ValueError(side)
+            reopen = self.status != 'running'
+            if reopen:  # checkmate/stalemate etc.: undo it and continue the same game
+                self.status, self.result, self.end_kind = 'running', '*', None
+                self.stop_event = threading.Event()
             undone = self.moves[-count:]
             for _ in range(count):
                 self.board.pop()
@@ -756,6 +973,8 @@ class Arena:
             self.reason = f"{side} took back {' '.join(m['san'] for m in undone)}"
             self._save()
             self.turn_changed.notify_all()
+            if reopen:
+                self._spawn_worker()
 
     def answer_draw(self, action):
         """Accept or decline the opponent's open draw offer on a human's turn."""
@@ -771,7 +990,7 @@ class Arena:
             if offer is None or offer == side:
                 raise ValueError('There is no draw offer to answer.')
             if action == 'accept':
-                self._finish('finished', '1/2-1/2', f'Draw by agreement ({side} accepted)')
+                self._finish('finished', '1/2-1/2', f'Draw by agreement ({side} accepted)', 'agreement')
                 self.turn_changed.notify_all()
             else:
                 self.draw_offer = None
@@ -787,7 +1006,7 @@ class Arena:
                 raise ValueError('Only a human player can resign. Use Stop to end an LLM-vs-LLM game.')
             # Cancel any in-flight LLM request; the worker exits on its next check.
             self.stop_event.set()
-            self._finish('finished', '0-1' if side == 'White' else '1-0', side + ' resigned')
+            self._finish('finished', '0-1' if side == 'White' else '1-0', side + ' resigned', 'resign')
             self.turn_changed.notify_all()
 
     def _await_human(self, side):
@@ -810,22 +1029,22 @@ class Arena:
             if self.deadline is not None:
                 remaining = self.deadline - time.monotonic()
                 if remaining <= 0:
-                    self._forfeit(side + ' lost on time')
+                    self._forfeit(side + ' lost on time', 'time')
                     return False
                 timeout = min(timeout, remaining)
             self.turn_changed.wait(timeout)
 
-    def _finish(self, status, result, reason):
-        self.status, self.result, self.reason = status, result, reason
+    def _finish(self, status, result, reason, kind):
+        self.status, self.result, self.reason, self.end_kind = status, result, reason, kind
         self.deadline, self.turn_limit = None, None
         self._save()
 
-    def _forfeit(self, reason):
+    def _forfeit(self, reason, kind):
         winner = not self.board.turn
         if self.board.has_insufficient_material(winner):
-            self._finish('finished', '1/2-1/2', reason + '; opponent has insufficient mating material')
+            self._finish('finished', '1/2-1/2', reason + '; opponent has insufficient mating material', kind)
         else:
-            self._finish('finished', '1-0' if winner else '0-1', reason)
+            self._finish('finished', '1-0' if winner else '0-1', reason, kind)
 
     def _request(self, board, history, feedback, deadline, situation, cancel):
         if self.stop_event.is_set():
@@ -882,7 +1101,7 @@ class Arena:
         except Exception as exc:
             with self.lock:
                 if self.status == 'running':
-                    self._finish('interrupted', '*', f'Unexpected server error: {type(exc).__name__}')
+                    self._finish('interrupted', '*', f'Unexpected server error: {type(exc).__name__}', 'error')
 
     def _run(self):
         while not self.stop_event.is_set():
@@ -892,10 +1111,10 @@ class Arena:
                     return
                 outcome = self.board.outcome(claim_draw=True)
                 if outcome:
-                    self._finish('finished', outcome.result(), outcome.termination.name.replace('_', ' ').capitalize())
+                    self._finish('finished', outcome.result(), outcome.termination.name.replace('_', ' ').capitalize(), 'board')
                     return
                 if self.config['max_moves'] and len(self.moves) >= self.config['max_moves'] * 2:
-                    self._finish('interrupted', '*', 'Maximum game length reached')
+                    self._finish('interrupted', '*', 'Maximum game length reached', 'cap')
                     return
                 side = 'White' if self.board.turn else 'Black'
                 if self._player(side) == 'human':
@@ -918,7 +1137,7 @@ class Arena:
             feedback = ''
             for attempt in range(1, 4):
                 response, failure, move = {}, None, None
-                accepted, offered = False, False
+                accepted, offered, kind = False, False, 'ok'
                 api_failure, api_retryable, retry_after = False, False, None
                 attempt_started = time.monotonic()
                 try:
@@ -927,13 +1146,13 @@ class Arena:
                 except Cancelled:
                     return
                 except TurnAbandoned:
-                    failure = 'Cancelled: takeback'
+                    failure, kind = 'Cancelled: takeback', 'discarded'
                 except TimeoutError:
-                    failure = 'Turn deadline exceeded'
+                    failure, kind = 'Turn deadline exceeded', 'timeout'
                 except ValueError as exc:
-                    failure = str(exc)
+                    failure, kind = str(exc), 'invalid'
                 except ApiError as exc:
-                    failure = str(exc)
+                    failure, kind = str(exc), 'api'
                     api_retryable, retry_after = exc.retryable, exc.retry_after
                     api_failure = True
                 with self.lock:
@@ -943,22 +1162,23 @@ class Arena:
                         # A takeback changed the position: never apply this reply.
                         self.attempts.append({'ply': len(self.moves) + 1, 'side': side, 'model': model,
                                               'attempt': attempt, 'seconds': round(time.monotonic() - attempt_started, 3),
-                                              'response': response, 'error': 'Discarded: position changed by a takeback'})
+                                              'response': response, 'error': 'Discarded: position changed by a takeback',
+                                              'kind': 'discarded'})
                         self._save()
                         break
                     elapsed = time.monotonic() - started
                     timed_out = time.monotonic() >= deadline
                     if timed_out:
-                        failure, move = 'Turn deadline exceeded', None
+                        failure, move, kind = 'Turn deadline exceeded', None, 'timeout'
                     entry = {'ply': len(self.moves) + 1, 'side': side, 'model': model,
                              'attempt': attempt, 'seconds': round(time.monotonic() - attempt_started, 3),
-                             'response': response, 'error': failure}
+                             'response': response, 'error': failure, 'kind': kind}
                     self.attempts.append(entry)
                     if timed_out:
-                        self._forfeit(side + ' lost on time')
+                        self._forfeit(side + ' lost on time', 'time')
                         return
                     if accepted:
-                        self._finish('finished', '1/2-1/2', f'Draw by agreement ({side} accepted)')
+                        self._finish('finished', '1/2-1/2', f'Draw by agreement ({side} accepted)', 'agreement')
                         return
                     if move is not None:
                         self._commit_move(move, side, 'llm', model, elapsed, offered, response.get('usage', {}))
@@ -966,10 +1186,10 @@ class Arena:
                     # Only transport/provider errors are API failures; malformed moves are forfeits.
                     is_api = api_failure
                     if is_api and (not api_retryable or attempt == 3):
-                        self._finish('interrupted', '*', failure)
+                        self._finish('interrupted', '*', failure, 'error')
                         return
                     if attempt == 3:
-                        self._forfeit(side + ' returned three invalid moves')
+                        self._forfeit(side + ' returned three invalid moves', 'invalid')
                         return
                     feedback = failure
                     self.reason = f'{side}: retry {attempt + 1}/3'
@@ -1012,7 +1232,7 @@ class Arena:
 
     def record(self):
         return {'app_version': APP_VERSION, 'id': self.game_id, 'demo': self.demo, 'config': self.config,
-                'status': self.status, 'result': self.result, 'reason': self.reason,
+                'status': self.status, 'result': self.result, 'reason': self.reason, 'end_kind': self.end_kind,
                 'fen': self.board.fen(), 'moves': self.moves, 'attempts': self.attempts,
                 'takebacks': self.takebacks, 'usage_totals': self.usage_totals()}
 
@@ -1057,11 +1277,8 @@ class Arena:
                           'can_start': not (self.worker and self.worker.is_alive()),
                           'key_ready': self.demo or bool(os.environ.get('OPENROUTER_API_KEY', '').strip()),
                           'storage_error': self.storage_error,
-                          'svg': chess.svg.board(self.board, lastmove=last,
-                              orientation=chess.BLACK if orientation == 'black' else chess.WHITE,
-                              check=self.board.king(self.board.turn) if self.board.is_check() else None,
-                              size=560, colors={'square light': '#e9e5d9', 'square dark': '#769085',
-                                                'square light lastmove': '#d9cf7f', 'square dark lastmove': '#b7b463'})})
+                          'can_resume': self.status in ('interrupted', 'stopped') and self.game_id is not None,
+                          'svg': render_board(self.board, last, orientation)})
             return state
 
 
@@ -1289,6 +1506,29 @@ def make_handler(arena, token):
                 return
             if path == '/api/state':
                 return self.send(200, arena.snapshot())
+            try:
+                if path == '/api/games':
+                    return self.send(200, {'games': arena.library.summaries(limit=500)})
+                if path.startswith('/api/games/'):
+                    return self.send(200, arena.library.load(path[len('/api/games/'):]))
+                if path == '/api/leaderboard':
+                    return self.send(200, {'players': leaderboard(arena.library.summaries())})
+                if path == '/api/board':
+                    query = parse_qs(urlparse(self.path).query)
+                    fen = query.get('fen', [''])[0]
+                    last = query.get('last', [''])[0]
+                    orientation = query.get('orientation', ['white'])[0]
+                    if len(fen) > 100 or orientation not in ('white', 'black'):
+                        raise ValueError('Invalid board request.')
+                    if last and not re.fullmatch(r'[a-h][1-8][a-h][1-8][qrbn]?', last):
+                        raise ValueError('Invalid last move.')
+                    board = chess.Board(fen)
+                    return self.send(200, {'svg': render_board(board, chess.Move.from_uci(last) if last else None,
+                                                               orientation)})
+            except GameNotFound as exc:
+                return self.send(404, {'error': str(exc)})
+            except ValueError as exc:
+                return self.send(400, {'error': str(exc)})
             if path == '/api/models':
                 if arena.demo:
                     return self.send(200, {'models': [{'id': 'demo/random-legal', 'name': 'Demo random mover',
@@ -1328,6 +1568,8 @@ def make_handler(arena, token):
                     arena.answer_draw(body.get('action'))
                 elif self.path == '/api/resign':
                     arena.resign()
+                elif self.path == '/api/resume':
+                    arena.resume(body.get('id'))
                 else:
                     return self.send(404, {'error': 'Not found'})
                 self.send(200, {'ok': True})
