@@ -2088,5 +2088,41 @@ class HttpTests(ArenaTestCase):
         self.assertEqual([m['id'] for m in payload['models']], ['demo/random-legal'])
 
 
+class PageTests(unittest.TestCase):
+    """Static checks on the embedded page: the script and the markup must agree."""
+
+    def setUp(self):
+        self.markup, _, self.script = llm_chess.HTML.rpartition('<script>')
+
+    def test_script_ids_exist_exactly_once(self):
+        ids = re.findall(r'\bid="([^"]+)"', self.markup)
+        duplicates = sorted({i for i in ids if ids.count(i) > 1})
+        self.assertEqual(duplicates, [], 'duplicate element IDs')
+        used = set(re.findall(r"\$\('([A-Za-z0-9_]+)'\)", self.script))
+        # IDs the script builds from a side, a card position or an export format.
+        for side in ('white', 'black'):
+            used |= {side, side + 'Hint', side + 'ModelRow', side + 'ReasoningRow', side + 'HumanNote', side + '_reasoning'}
+        used |= {'topCard', 'bottomCard', 'pgn', 'json'}
+        self.assertEqual(sorted(used - set(ids)), [], 'IDs used by the script but missing from the page')
+
+    def test_icons_used_are_defined(self):
+        defined = set(re.findall(r'<symbol id="(i-[a-z0-9-]+)"', self.markup))
+        used = set(re.findall(r"#(i-[a-z0-9-]+)", llm_chess.HTML))
+        self.assertTrue(defined)
+        self.assertEqual(sorted(used - defined), [])
+
+    def test_theme_choice_overrides_system_theme(self):
+        self.assertIn('id="themeBtn"', self.markup)
+        self.assertIn(':root[data-theme="light"]', self.markup)
+        self.assertIn(':root:not([data-theme="dark"])', self.markup)
+        self.assertIn("const token='__TOKEN__'", self.script)
+
+    def test_board_is_drawn_without_margin(self):
+        # Coordinates are drawn inside the edge squares by the page, so the board uses its full size.
+        svg = llm_chess.render_board(chess.Board(), None, 'black')
+        self.assertIn('viewBox="0 0 360 360"', svg)
+        self.assertEqual(len(re.findall(r'<rect[^>]*class="square [^"]*"', svg)), 64)
+
+
 if __name__ == '__main__':
     unittest.main()
