@@ -14,7 +14,7 @@ Open http://127.0.0.1:8765, pick a quick setup (**Play White vs LLM**, **Play Bl
 Each side is **LLM** (an OpenRouter model ID and a reasoning effort) or **Human**. **Swap sides** exchanges them.
 
 - **LLM vs LLM**: the models play automatically until there is a result.
-- **Human vs LLM**: click a piece, then one of the highlighted squares. You can also type a move in SAN (`Nf3`, `O-O`, `e8=Q`) or UCI (`g1f3`, `e7e8q`). A picker appears when a pawn promotes. The board is drawn from your side, and **Resign** is available at any time.
+- **Human vs LLM**: drag a piece, or click it and then a highlighted square. Dots mark quiet moves, rings mark captures, and **Esc** cancels. You can also type a move in SAN (`Nf3`, `O-O`, `e8=Q`) or UCI (`g1f3`, `e7e8q`). When a pawn promotes, a picker opens over the board. The board is drawn from your side, and **Resign** is available at any time.
 - **Human vs human**: two people share the board (hot-seat). No API key is needed. **Resign** applies to the side to move.
 
 After a game, **Rematch** replays the same setup, **Rematch, swap colours** switches sides, and **New setup** reopens the form with the last game's settings.
@@ -27,14 +27,14 @@ No key or credits? Run `python llm_chess.py --demo` and play against a random le
   - If the LLM is still thinking, its request is cancelled and any late reply is thrown away. OpenRouter may still bill a request that was already sent.
   - In hot-seat games, Take back undoes the last move.
   - To play without takebacks, untick **Allow takebacks** under **Advanced settings**.
-- **Draw offers** work as in over-the-board chess: tick **Offer a draw with my move**, then move. The LLM answers on its next turn, either by accepting or by playing on.
+- **Draw offers** work as in over-the-board chess: tick **Offer draw** next to the move box, then move. The LLM answers on its next turn, either by accepting or by playing on.
 - **When an LLM offers you a draw**, an **Accept draw** / **Decline** banner appears. Making a move also declines.
 - **In the move list**, offers are marked `(=)`.
 - **LLM-vs-LLM games** never include draw offers.
 
 ## Watching them think: reasoning and the evaluation bar
 
-- **Reasoning panel** (under the board):
+- **Reasoning panel** (beside the board, above the moves; under the board on phones):
   - **Live:** shows what the model to move is thinking, as it thinks.
   - **After a move:** click any move in the list to read the reasoning behind it.
   - **On/off:** turn the panel on or off with the **Reasoning** toggle above the board.
@@ -98,7 +98,7 @@ The **Tournament** tab runs a single-elimination bracket of 2–16 LLMs until on
 - **Replay step by step**: the button under the move list opens the current or just-finished game at its first position. **Library** lists all saved games, newest first; click one to replay it on the board:
   - **⏮ ◀ ▶ ⏭**, the ← → Home End keys, or a click on any move.
   - **Autoplay** (0.5–2 s per move; Space plays and pauses).
-  - Each step shows that move's reasoning and evaluation. **Close replay** returns to the tab you came from.
+  - Each step shows that move's reasoning and evaluation. While a replay is open it takes the place of the library lists. Its back button says where it returns (game, bracket or library), and **Close replay** does the same.
   - A live game keeps running while you replay; **Back to live game** returns to it.
 - **Leaderboard** ranks every player in your saved non-demo games:
   - **Elo** starts at 1500 with K = 32, so treat a handful of games as a hint, not a verdict.
@@ -144,7 +144,8 @@ Under **Advanced settings**:
 - **Logs**: PGN and JSON files are saved to `chess_games/` after every move.
   - In the JSON: human moves are marked `"player": "human"` and draw offers `"offer_draw": true`. Taken-back moves are kept under `takebacks`. The request log has each attempt's usage and `kind` (ok, invalid, api, timeout, discarded). `end_kind` records how the game ended.
   - In the PGN: `WhitePlayer`/`BlackPlayer` tags and a `Takebacks` count.
-- **Theme**: the app follows your system's light or dark setting.
+- **Theme**: the button at the top right switches between System, Light and Dark. The choice is remembered in this browser.
+- **Phones**: the tabs move to a bar at the bottom of the screen, and the board fills the width.
 - **Command-line options**:
   - `--demo`: random legal moves without API calls.
   - `--port 8766`: use another port.
