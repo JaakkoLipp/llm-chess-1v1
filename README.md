@@ -9,6 +9,8 @@ python llm_chess.py
 
 Open http://127.0.0.1:8765, pick a quick setup (**Play White vs LLM**, **Play Black vs LLM**, **LLM vs LLM** or **Two players**) or choose each side yourself, then click **Start game**. API usage costs OpenRouter credits; the key stays in server memory.
 
+Prefer a native Linux window? [`native/`](native/README.md) has a desktop port built with GPUI that shares this app's saved games.
+
 ## Players
 
 Each side is **LLM** (an OpenRouter model ID and a reasoning effort) or **Human**. **Swap sides** exchanges them.
