@@ -893,6 +893,14 @@ class ModelCatalog:
                            + ' If the ID is right, choose Start anyway.')
 
 
+def set_pgn_comment(node, text):
+    """python-chess 2 keeps a list of comments per node; 1.x keeps one string."""
+    if text and hasattr(node, 'comments'):
+        node.comments = [text]
+    elif text:
+        node.comment = text
+
+
 def render_board(board, lastmove=None, orientation='white'):
     # No margin: the page draws the coordinates inside the edge squares.
     return chess.svg.board(board, lastmove=lastmove, size=560, colors=BOARD_COLORS, coordinates=False,
@@ -2012,11 +2020,12 @@ class Arena:
                 game.headers['HumanTimeControl'] = human_control
             if self.takebacks:
                 game.headers['Takebacks'] = str(len(self.takebacks))
-        node = game
+        node, comment = game, ''
         for record in self.moves:
+            set_pgn_comment(node, comment)
             node = node.add_variation(chess.Move.from_uci(record['uci']))
-            node.comment = f"Time taken: {record['seconds']:.3f}s" + (' Draw offered.' if record.get('offer_draw') else '')
-        node.comment = (node.comment + ' ' + self.reason).strip()
+            comment = f"Time taken: {record['seconds']:.3f}s" + (' Draw offered.' if record.get('offer_draw') else '')
+        set_pgn_comment(node, (comment + ' ' + self.reason).strip())
         return str(game) + '\n'
 
     def record(self):
