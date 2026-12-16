@@ -7,7 +7,7 @@ cd native
 cargo run --release              # add `-- --demo` to play random legal moves without API calls
 ```
 
-Building needs the latest stable Rust (`rustup update stable`), a C compiler and CMake. Running needs a Vulkan driver (`mesa-vulkan-drivers` on Debian and Ubuntu).
+Building needs the latest stable Rust (`rustup update stable`), a C compiler, CMake and the fontconfig headers (`libfontconfig-dev` on Debian and Ubuntu). Running needs a Vulkan driver (`mesa-vulkan-drivers` on Debian and Ubuntu).
 
 ## Players
 
