@@ -76,6 +76,7 @@ pub struct ChessApp {
     show_eval: bool,
     notice: Option<SharedString>,
     reasoning_scroll: ScrollHandle,
+    moves_scroll: ScrollHandle,
 }
 
 impl ChessApp {
@@ -130,6 +131,7 @@ impl ChessApp {
             show_eval: true,
             notice: None,
             reasoning_scroll: ScrollHandle::new(),
+            moves_scroll: ScrollHandle::new(),
         }
     }
 
@@ -191,6 +193,7 @@ impl ChessApp {
         self.thinking.clear();
         self.selected = None;
         self.promotion.clear();
+        self.moves_scroll.scroll_to_bottom();
         if let Some(game) = &self.game {
             if let Err(error) = game.save(&self.dir) {
                 self.notice = Some(format!("Could not save the game: {error}").into());
@@ -713,7 +716,9 @@ impl ChessApp {
                 }),
             )
         });
-        card("Moves", cx).h(px(240.)).child(div().id("moves").flex_1().overflow_y_scroll().children(rows))
+        card("Moves", cx)
+            .h(px(240.))
+            .child(div().id("moves").flex_1().overflow_y_scroll().track_scroll(&self.moves_scroll).children(rows))
     }
 
     fn reasoning_panel(&self, game: Option<&Game>, ply: usize, cx: &Context<Self>) -> impl IntoElement {
