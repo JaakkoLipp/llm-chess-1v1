@@ -22,3 +22,13 @@ jobs:
       - run: python -m pip install chess
       - run: sudo apt-get update && sudo apt-get install -y stockfish
       - run: python -m unittest -v test_llm_chess
+
+  native:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --locked
